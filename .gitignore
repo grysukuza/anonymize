@@ -6,5 +6,10 @@ __pycache__/
 # Test / tooling caches
 .pytest_cache/
 
+# Local secrets
+.env
+.env.*
+!.env.example
+
 # OS cruft
 .DS_Store

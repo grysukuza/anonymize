@@ -9,8 +9,7 @@ import random
 import re
 
 from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
-from presidio_anonymizer import AnonymizerEngine
-from presidio_anonymizer.entities import OperatorConfig
+from presidio_anonymizer import AnonymizerEngine, OperatorConfig
 
 
 # Heuristic pattern list for very rare/traceable conditions; remove from output.

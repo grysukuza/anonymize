@@ -4,10 +4,25 @@ Run with: ``pytest tests/test_app.py``
 (requires presidio + the ``en_core_web_lg`` spaCy model).
 """
 
+import os
 import sys
+import unittest
 from pathlib import Path
 
-import pytest
+try:
+    import presidio_analyzer  # noqa: F401
+    import pytest
+except ImportError:  # the lightweight auth CI job installs neither
+    raise unittest.SkipTest("requires pytest and presidio")
+
+from werkzeug.security import generate_password_hash
+
+USERNAME = "tester"
+PASSWORD = "correct horse battery staple"
+# app.py refuses to start without these, so set them before importing it.
+os.environ.setdefault("PRESIDIO_SESSION_SECRET", "s" * 48)
+os.environ["PRESIDIO_USERNAME"] = USERNAME
+os.environ["PRESIDIO_PASSWORD_HASH"] = generate_password_hash(PASSWORD)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "presidio_service"))
 
@@ -25,7 +40,7 @@ def client():
 
 @pytest.fixture()
 def logged_in(client):
-    res = client.post("/login", json={"username": "admin", "password": "anonymize123"})
+    res = client.post("/login", json={"username": USERNAME, "password": PASSWORD})
     assert res.status_code == 200
     return client
 
@@ -43,17 +58,17 @@ def test_index_serves_ui(client):
 
 
 def test_login_rejects_bad_credentials(client):
-    res = client.post("/login", json={"username": "admin", "password": "wrong"})
+    res = client.post("/login", json={"username": USERNAME, "password": "wrong"})
     assert res.status_code == 401
-    res = client.post("/login", json={"username": "ghost", "password": "anonymize123"})
+    res = client.post("/login", json={"username": "ghost", "password": PASSWORD})
     assert res.status_code == 401
 
 
 def test_login_logout_roundtrip(client):
     assert client.get("/session").get_json()["authenticated"] is False
-    client.post("/login", json={"username": "admin", "password": "anonymize123"})
+    client.post("/login", json={"username": USERNAME, "password": PASSWORD})
     state = client.get("/session").get_json()
-    assert state == {"authenticated": True, "username": "admin"}
+    assert state == {"authenticated": True, "username": USERNAME}
     client.post("/logout")
     assert client.get("/session").get_json()["authenticated"] is False
 
@@ -149,5 +164,5 @@ def test_integral_float_delta_is_accepted(logged_in):
 
 
 def test_login_with_non_ascii_password_does_not_crash(client):
-    res = client.post("/login", json={"username": "admin", "password": "pässword"})
+    res = client.post("/login", json={"username": USERNAME, "password": "pässword"})
     assert res.status_code == 401

@@ -4,6 +4,13 @@ Run with: ``pytest tests/test_openmed_tools.py``
 (requires presidio + the ``en_core_web_lg`` spaCy model).
 """
 
+import unittest
+
+try:
+    import presidio_analyzer  # noqa: F401
+except ImportError:  # the lightweight auth CI job doesn't install presidio
+    raise unittest.SkipTest("requires presidio")
+
 from anonymize_data import (
     BatchProcessor,
     PiiEntity,

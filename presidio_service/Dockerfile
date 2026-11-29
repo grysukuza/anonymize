@@ -18,12 +18,12 @@ RUN pip install --no-cache-dir --upgrade pip \
 # Copy application code (app.py imports the anonymize_data package)
 COPY anonymize_data/ ./anonymize_data/
 COPY presidio_service/app.py .
+COPY presidio_service/security_config.py .
 COPY presidio_service/templates/ ./templates/
 
 # Expose port
 EXPOSE 5000
 
-# --preload imports the app once before forking, so workers share the spaCy
-# model and the session signing key (otherwise cookies from one worker are
-# rejected by the other unless SESSION_SECRET is set).
+# --preload imports the app once before forking, so both workers share one
+# loaded copy of the spaCy model instead of each loading their own.
 CMD ["gunicorn", "--preload", "-w", "2", "-b", "0.0.0.0:5000", "app:app"]

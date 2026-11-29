@@ -1,15 +1,15 @@
 """
 Flask application for the Presidio anonymization microservice.
 """
-import hmac
-import os
 import re
-import secrets
 import sys
 from pathlib import Path
 
 from flask import Flask, request, jsonify, render_template, session
-from presidio_anonymizer.entities import OperatorConfig
+from presidio_anonymizer import OperatorConfig
+from werkzeug.security import check_password_hash
+
+from security_config import load_security_config
 
 try:
     from anonymize_data.core import get_analyzer, get_anonymizer
@@ -22,17 +22,10 @@ except ModuleNotFoundError:
     from anonymize_data.openmed_tools import DEIDENTIFY_METHODS, deidentify, extract_pii
 
 app = Flask(__name__)
-# Sessions survive restarts only when SESSION_SECRET is set; the random
-# fallback keeps the demo safe to expose without a hardcoded key.
-app.secret_key = os.environ.get("SESSION_SECRET") or secrets.token_hex(32)
+security_config = load_security_config()
+app.secret_key = security_config.session_secret
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
-
-# Simple demo credentials for local usage; override via environment.
-VALID_USERS = {
-    os.environ.get("ANONYMIZE_USERNAME", "admin"): os.environ.get(
-        "ANONYMIZE_PASSWORD", "anonymize123"
-    ),
-}
+VALID_USERS = {security_config.username: security_config.password_hash}
 
 # Warm the shared engines at import time so the first request doesn't pay the
 # spaCy model load. Both the /anonymize and /pii/* routes use this same pair.
@@ -106,12 +99,13 @@ def health():
 @app.post("/login")
 def login():
     data = _get_json() or {}
-    username = str(data.get("username", ""))
-    password = str(data.get("password", ""))
-    expected = VALID_USERS.get(username)
-    # compare_digest rejects non-ASCII str, so compare the UTF-8 bytes.
-    if expected is not None and hmac.compare_digest(
-        expected.encode("utf-8"), password.encode("utf-8")
+    username = data.get("username", "")
+    password = data.get("password", "")
+    password_hash = VALID_USERS.get(username) if isinstance(username, str) else None
+    if (
+        password_hash
+        and isinstance(password, str)
+        and check_password_hash(password_hash, password)
     ):
         session["authenticated"] = True
         session["username"] = username
