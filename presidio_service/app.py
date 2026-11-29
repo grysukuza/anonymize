@@ -2,25 +2,63 @@
 Flask application for the Presidio anonymization microservice.
 """
 import re
+import sys
+from pathlib import Path
+
 from flask import Flask, request, jsonify, render_template, session
-from presidio_analyzer import AnalyzerEngine
-from presidio_anonymizer import AnonymizerEngine, OperatorConfig
+from presidio_anonymizer import OperatorConfig
 from werkzeug.security import check_password_hash
 
 from security_config import load_security_config
 
+try:
+    from anonymize_data.core import get_analyzer, get_anonymizer
+    from anonymize_data.openmed_tools import DEIDENTIFY_METHODS, deidentify, extract_pii
+except ModuleNotFoundError:
+    # Running from presidio_service/ without the package installed: the
+    # repository root (one level up) holds anonymize_data/.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from anonymize_data.core import get_analyzer, get_anonymizer
+    from anonymize_data.openmed_tools import DEIDENTIFY_METHODS, deidentify, extract_pii
+
 app = Flask(__name__)
 security_config = load_security_config()
 app.secret_key = security_config.session_secret
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 VALID_USERS = {security_config.username: security_config.password_hash}
 
-# Initialize Presidio engines once at startup
-analyzer = AnalyzerEngine()
-anonymizer = AnonymizerEngine()
+# Warm the shared engines at import time so the first request doesn't pay the
+# spaCy model load. Both the /anonymize and /pii/* routes use this same pair.
+analyzer = get_analyzer()
+anonymizer = get_anonymizer()
 
 
 def _is_logged_in() -> bool:
     return bool(session.get("authenticated"))
+
+
+def _get_json() -> dict | None:
+    """Parse the request body as JSON, returning None when it is invalid."""
+    data = request.get_json(force=True, silent=True)
+    return data if isinstance(data, dict) else None
+
+
+def _parse_int(value, default: int = 0) -> int | None:
+    """Coerce a JSON value to int, returning None when it isn't a whole number.
+
+    bool is rejected even though it subclasses int, and floats only pass when
+    integral: int(0.9) would silently apply 0 instead of what was sent.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _adjust_numbers(text: str, delta: int) -> str:
@@ -60,7 +98,7 @@ def health():
 
 @app.post("/login")
 def login():
-    data = request.get_json(force=True) or {}
+    data = _get_json() or {}
     username = data.get("username", "")
     password = data.get("password", "")
     password_hash = VALID_USERS.get(username) if isinstance(username, str) else None
@@ -96,11 +134,17 @@ def anonymize():
     if not _is_logged_in():
         return jsonify({"error": "Login required."}), 401
 
-    data = request.get_json(force=True)
-    if not data or "text" not in data:
+    data = _get_json()
+    if data is None or "text" not in data:
         return jsonify({"error": "Missing 'text' field in JSON body."}), 400
 
     text = data["text"]
+    if not isinstance(text, str):
+        return jsonify({"error": "'text' must be a string."}), 400
+
+    delta = _parse_int(data.get("number_delta"))
+    if delta is None:
+        return jsonify({"error": "'number_delta' must be an integer."}), 400
 
     # Analyze text for PII
     results = analyzer.analyze(text=text, language="en")
@@ -120,13 +164,68 @@ def anonymize():
     ).text
 
     if data.get("adjust_numbers"):
-        delta = int(data.get("number_delta", 0))
         anonymized = _adjust_numbers(anonymized, delta)
 
     if data.get("remove_unusual_words"):
         anonymized = _remove_unusual_words(anonymized)
 
     return jsonify({"text": anonymized}), 200
+
+
+@app.post("/pii/extract")
+def pii_extract():
+    """OpenMed-style PII extraction.
+
+    Request JSON:  {"text": "...", "lang": "en"}
+    Response JSON: {"entities": [{"label", "text", "start", "end", "score"}, ...]}
+    """
+    if not _is_logged_in():
+        return jsonify({"error": "Login required."}), 401
+
+    data = _get_json()
+    if data is None or "text" not in data:
+        return jsonify({"error": "Missing 'text' field in JSON body."}), 400
+    if not isinstance(data["text"], str):
+        return jsonify({"error": "'text' must be a string."}), 400
+
+    entities = extract_pii(data["text"], lang=data.get("lang", "en"))
+    return jsonify({"entities": [e.to_dict() for e in entities]}), 200
+
+
+@app.post("/pii/deidentify")
+def pii_deidentify():
+    """OpenMed-style de-identification.
+
+    Request JSON:  {"text": "...", "method": "mask|replace|hash|shift_dates",
+                    "lang": "en", "date_shift_days": int}
+    Response JSON: {"text": "...", "method": "..."}
+    """
+    if not _is_logged_in():
+        return jsonify({"error": "Login required."}), 401
+
+    data = _get_json()
+    if data is None or "text" not in data:
+        return jsonify({"error": "Missing 'text' field in JSON body."}), 400
+    if not isinstance(data["text"], str):
+        return jsonify({"error": "'text' must be a string."}), 400
+
+    method = data.get("method", "mask")
+    if method not in DEIDENTIFY_METHODS:
+        return jsonify({
+            "error": f"Invalid method. Choose one of: {', '.join(DEIDENTIFY_METHODS)}"
+        }), 400
+
+    shift_days = _parse_int(data.get("date_shift_days"))
+    if shift_days is None:
+        return jsonify({"error": "'date_shift_days' must be an integer."}), 400
+
+    result = deidentify(
+        data["text"],
+        method=method,
+        lang=data.get("lang", "en"),
+        date_shift_days=shift_days,
+    )
+    return jsonify({"text": result, "method": method}), 200
 
 
 if __name__ == "__main__":

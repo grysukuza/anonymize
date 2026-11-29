@@ -1,3 +1,5 @@
+# Build from the repository root so the anonymize_data package is in context:
+#   docker build -f presidio_service/Dockerfile -t presidio-service .
 FROM python:3.11-slim
 
 # Install system dependencies
@@ -8,18 +10,20 @@ RUN apt-get update \
 WORKDIR /app
 
 # Install Python dependencies
-COPY requirements.txt .
+COPY presidio_service/requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt \
     && python -m spacy download en_core_web_lg
 
-# Copy application code
-COPY app.py .
-COPY security_config.py .
-COPY templates/ ./templates/
+# Copy application code (app.py imports the anonymize_data package)
+COPY anonymize_data/ ./anonymize_data/
+COPY presidio_service/app.py .
+COPY presidio_service/security_config.py .
+COPY presidio_service/templates/ ./templates/
 
 # Expose port
 EXPOSE 5000
 
-# Run the Gunicorn server
-CMD ["gunicorn", "-w", "2", "-b", "0.0.0.0:5000", "app:app"]
+# --preload imports the app once before forking, so both workers share one
+# loaded copy of the spaCy model instead of each loading their own.
+CMD ["gunicorn", "--preload", "-w", "2", "-b", "0.0.0.0:5000", "app:app"]

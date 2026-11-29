@@ -97,7 +97,8 @@ class SecurityConfigTests(unittest.TestCase):
         self.assertNotIn(previous_password, combined)
         self.assertIn("load_security_config()", app_source)
         self.assertIn("check_password_hash", app_source)
-        self.assertIn("COPY security_config.py .", docker_source)
+        # The image builds from the repo root so it can include anonymize_data/.
+        self.assertIn("COPY presidio_service/security_config.py .", docker_source)
         self.assertLess(
             readme_source.index('f"{base_url}/login"'),
             readme_source.index('f"{base_url}/anonymize"'),
@@ -108,8 +109,13 @@ class SecurityConfigTests(unittest.TestCase):
         analyzer_module = types.ModuleType("presidio_analyzer")
         anonymizer_module = types.ModuleType("presidio_anonymizer")
 
+        class _Registry:
+            def add_recognizer(self, recognizer):
+                pass
+
         class AnalyzerEngine:
-            pass
+            def __init__(self, *args, **kwargs):
+                self.registry = _Registry()
 
         class AnonymizerEngine:
             pass
@@ -118,7 +124,17 @@ class SecurityConfigTests(unittest.TestCase):
             def __init__(self, *args, **kwargs):
                 pass
 
+        class Pattern:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class PatternRecognizer:
+            def __init__(self, *args, **kwargs):
+                pass
+
         analyzer_module.AnalyzerEngine = AnalyzerEngine
+        analyzer_module.Pattern = Pattern
+        analyzer_module.PatternRecognizer = PatternRecognizer
         anonymizer_module.AnonymizerEngine = AnonymizerEngine
         anonymizer_module.OperatorConfig = OperatorConfig
 
