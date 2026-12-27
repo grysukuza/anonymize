@@ -241,16 +241,20 @@ def _preserve_digit_layout(original: str, generated: str) -> str:
     return "".join(next(digits, "0") if c.isdigit() else c for c in original)
 
 
-def _fake_value(label: str, original: str, faker, seed: str) -> str:
+def _fake_value(label: str, original: str, faker, seed: str, key: bytes) -> str:
     """Produce deterministic, locale-aware synthetic data for a label.
 
     Seeding per-original-value keeps replacements consistent within and across
-    documents (the same name always maps to the same synthetic name).
+    documents (the same name always maps to the same synthetic name). The seed
+    is keyed with the secret pseudonym key: a plain hash of a public seed and
+    the value let anyone rebuild the mapping and reverse a short identifier
+    such as an SSN by trying every candidate.
     """
     if faker is None:
         return f"[{label}]"
 
-    faker.seed_instance(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16) % (2**32))
+    digest = hmac.new(key, seed.encode("utf-8"), hashlib.sha256).hexdigest()
+    faker.seed_instance(int(digest, 16) % (2**32))
 
     upper = label.upper()
     if upper in {"PERSON", "NAME"}:
@@ -297,7 +301,9 @@ def deidentify(
         Replace each span with a ``[LABEL]`` placeholder.
     ``replace``
         Substitute realistic, format-preserving synthetic data (Faker-backed;
-        falls back to ``[LABEL]`` when Faker is not installed).
+        falls back to ``[LABEL]`` when Faker is not installed). Replacements
+        are keyed with the same secret as ``hash``, so they stay stable across
+        runs only when ``hash_key`` or ``ANONYMIZE_HASH_KEY`` is set.
     ``hash``
         Replace with a keyed one-way token ``[LABEL_<hmac>]`` (HMAC-SHA256,
         128 bits) — irreversible but stable, so equal inputs collapse to equal
@@ -334,7 +340,7 @@ def deidentify(
         elif method == "hash":
             replacement = _hash_token(original, ent.label, key)
         elif method == "replace":
-            replacement = _fake_value(ent.label, original, faker, seed=f"{seed}:{original}")
+            replacement = _fake_value(ent.label, original, faker, seed=f"{seed}:{original}", key=key)
         else:  # shift_dates
             shifted = (
                 _shift_date_string(original, date_shift_days)
@@ -398,6 +404,10 @@ class BatchProcessor:
         Input is pulled lazily in ``batch_size`` chunks and nothing is retained
         after it is yielded, so memory stays bounded for any corpus size.
         """
+        if isinstance(texts, (str, bytes, bytearray)):
+            # A lone string iterates as single characters, none of which
+            # matches a name or SSN, so it came back with the PHI intact.
+            raise TypeError("texts must be a collection of documents, not one string; wrap it in a list")
         iterator = iter(texts)
         while chunk := list(islice(iterator, self.batch_size)):
             for text in chunk:
