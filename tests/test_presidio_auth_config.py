@@ -9,7 +9,6 @@ import uuid
 
 from werkzeug.security import generate_password_hash
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_DIR = ROOT / "presidio_service"
 sys.path.insert(0, str(SERVICE_DIR))

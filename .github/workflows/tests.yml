@@ -1,0 +1,39 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: presidio_service/requirements.txt
+      - name: Install the service, the spaCy model and the check tools
+        run: |
+          python -m pip install -r presidio_service/requirements.txt pytest pytest-cov ruff radon
+          python -m pip install https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl
+      - name: Lint
+        run: ruff check .
+      # Runs the real Presidio engine, including the detection corpus in
+      # tests/corpus.py: any identifier that gets through fails the build.
+      - name: Test
+        run: >-
+          python -m pytest tests/ -q
+          --cov=anonymize_data --cov=presidio_service --cov-report=json:coverage.json
+      - name: CRAP score gate
+        run: python scripts/crap.py coverage.json anonymize_data presidio_service

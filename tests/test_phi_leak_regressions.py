@@ -12,10 +12,9 @@ try:
     import faker  # noqa: F401
     import presidio_analyzer  # noqa: F401
 except ImportError:  # the lightweight auth CI job installs neither
-    raise unittest.SkipTest("requires presidio and faker")
+    raise unittest.SkipTest("requires presidio and faker") from None
 
-from anonymize_data import BatchProcessor, PiiEntity, deidentify
-from anonymize_data import openmed_tools
+from anonymize_data import BatchProcessor, PiiEntity, deidentify, openmed_tools
 
 TEXT = "SSN 126-48-6789."
 
@@ -54,6 +53,37 @@ class BatchRejectsALoneStringTest(unittest.TestCase):
         with mock.patch.object(openmed_tools, "extract_pii", side_effect=_detect):
             out = BatchProcessor(operation="deidentify", method="mask").process_texts([TEXT])
         self.assertEqual(out, ["SSN [US_SSN]."])
+
+
+class ReplacementByLabelTest(unittest.TestCase):
+    CASES = [
+        ("PERSON", "John Smith"),
+        ("EMAIL_ADDRESS", "john.smith@example.com"),
+        ("PHONE_NUMBER", "555-123-4567"),
+        ("LOCATION", "Springfield"),
+        ("US_SSN", "126-48-6789"),
+        ("CREDIT_CARD", "4111-1111-1111-1111"),
+        ("DATE_TIME", "2024-03-15"),
+        ("URL", "https://example.org/u/jsmith"),
+        ("IP_ADDRESS", "203.0.113.77"),
+        ("IP_ADDRESS", "2001:db8::1"),
+        ("MEDICAL_RECORD_NUMBER", "MRN789012"),
+        ("HOSPITAL", "St. Mary's Hospital"),
+        ("SOMETHING_ELSE", "whatever"),
+    ]
+
+    def test_every_label_gets_a_synthetic_value_that_is_not_the_original(self):
+        fake = openmed_tools._get_faker()
+        for label, original in self.CASES:
+            with self.subTest(label=label, original=original):
+                value = openmed_tools._fake_value(label, original, fake, seed=f"s:{original}", key=b"k")
+                self.assertTrue(value)
+                self.assertNotEqual(value, original)
+                again = openmed_tools._fake_value(label, original, fake, seed=f"s:{original}", key=b"k")
+                self.assertEqual(value, again)
+
+    def test_without_faker_the_label_placeholder_is_used(self):
+        self.assertEqual(openmed_tools._fake_value("PERSON", "John Smith", None, seed="s", key=b"k"), "[PERSON]")
 
 
 if __name__ == "__main__":

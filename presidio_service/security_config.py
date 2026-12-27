@@ -1,9 +1,10 @@
 """Fail-closed security configuration for the Presidio web service."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 import re
-from typing import Mapping
+
 from werkzeug.security import check_password_hash
 
 

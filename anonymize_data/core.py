@@ -11,7 +11,6 @@ import re
 from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
 from presidio_anonymizer import AnonymizerEngine, OperatorConfig
 
-
 # Heuristic pattern list for very rare/traceable conditions; remove from output.
 RARE_DISEASE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bprogeria\b", re.IGNORECASE),
@@ -35,7 +34,10 @@ class HospitalRecognizer(PatternRecognizer):
         patterns = [
             Pattern(
                 name="hospital_pattern",
-                regex=r"\b(?:General Hospital|St\. Mary's Hospital|City Clinic|Northwestern Memorial Hospital|University of Chicago)\b",
+                regex=(
+                    r"\b(?:General Hospital|St\. Mary's Hospital|City Clinic"
+                    r"|Northwestern Memorial Hospital|University of Chicago)\b"
+                ),
                 score=0.85,
             )
         ]
@@ -64,7 +66,7 @@ def _remove_rare_disease_terms(text: str) -> str:
 def _shift_dates(text: str, config: _DateShiftConfig) -> str:
     """Apply deterministic date shifting to reduce linkage risk while keeping chronology."""
 
-    rng = random.Random(int(hashlib.sha256(config.seed.encode("utf-8")).hexdigest(), 16))
+    rng = random.Random(int(hashlib.sha256(config.seed.encode("utf-8")).hexdigest(), 16))  # noqa: S311
     shift_days = rng.randint(config.min_days, config.max_days)
 
     def _replace(match: re.Match[str]) -> str:
