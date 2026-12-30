@@ -200,27 +200,44 @@ class DetectionIncomplete(RuntimeError):
 
 
 class _TimeoutWatch(logging.Handler):
-    """Collects the names of patterns Presidio gave up on.
+    """Ends a scan when Presidio gives up on a pattern.
 
     Presidio catches a pattern's timeout itself and returns what the other
-    patterns found. The warning it logs is the only sign that happened.
+    patterns found. The warning it logs is the only sign that happened. The
+    warning is logged in the thread doing the scan, so raising here stops that
+    scan at once, before the remaining patterns run to their limits too.
     """
 
     def __init__(self) -> None:
         super().__init__(level=logging.WARNING)
         self._scan = threading.local()
 
-    def start(self) -> None:
-        self._scan.timed_out = []
+    def start(self) -> list[str] | None:
+        """Start a record for a scan on this thread. Hand the result to ``stop``.
 
-    def stop(self) -> list[str]:
-        timed_out, self._scan.timed_out = self._scan.timed_out, None
+        A scan can start inside another one on the same thread (a log handler
+        that de-identifies what it logs), so the outer scan's record is kept.
+        """
+        outer = getattr(self._scan, "timed_out", None)
+        self._scan.timed_out = []
+        return outer
+
+    def stop(self, outer: list[str] | None) -> list[str]:
+        timed_out, self._scan.timed_out = self._scan.timed_out, outer
         return timed_out
 
     def emit(self, record: logging.LogRecord) -> None:
         timed_out = getattr(self._scan, "timed_out", None)
-        if timed_out is not None and "timed out" in str(record.msg):
-            timed_out.append(str(record.args[0]) if record.args else "unknown")
+        if timed_out is None or "timed out" not in str(record.msg):
+            return
+        # Presidio names the pattern first in its pattern warnings only.
+        named = str(record.msg).startswith("Regex pattern") and record.args
+        timed_out.append(f"pattern {record.args[0]}" if named else "a check outside the named patterns")
+        raise DetectionIncomplete(_ran_out_of_time(timed_out))
+
+
+def _ran_out_of_time(timed_out: list[str]) -> str:
+    return f"Detection ran out of time on {', '.join(sorted(set(timed_out)))}."
 
 
 _TIMEOUT_WATCH = _TimeoutWatch()
@@ -245,7 +262,10 @@ def set_pattern_timeout(seconds: float) -> None:
     """Set how long one pattern may run on one text (Presidio's default is 60 s)."""
     if seconds <= 0:
         raise ValueError("The pattern timeout must be positive.")
-    for module in _timeout_holders():
+    holders = _timeout_holders()
+    if not holders:
+        raise RuntimeError("No loaded Presidio module keeps a pattern time limit, so none was set.")
+    for module in holders:
         module.REGEX_TIMEOUT_SECONDS = seconds
 
 
@@ -255,6 +275,10 @@ def _timeouts_would_be_seen() -> bool:
         _PRESIDIO_LOG.isEnabledFor(logging.WARNING)
         and _TIMEOUT_WATCH in _PRESIDIO_LOG.handlers
         and not _PRESIDIO_LOG.filters
+        and _TIMEOUT_WATCH.level <= logging.WARNING
+        and not _TIMEOUT_WATCH.filters
+        # Each module that can time out has to log to the logger being watched.
+        and all(getattr(module, "logger", None) is _PRESIDIO_LOG for module in _timeout_holders())
     )
 
 
@@ -275,14 +299,18 @@ def confirm_timeouts_are_seen() -> None:
     analyzer = get_analyzer()
     saved = [(module, module.REGEX_TIMEOUT_SECONDS) for module in _timeout_holders()]
     set_pattern_timeout(0.01)
-    _TIMEOUT_WATCH.start()
+    outer = _TIMEOUT_WATCH.start()
     try:
         analyzer.analyze(text="a" * 60 + "!", language="en", ad_hoc_recognizers=[probe])
+    except DetectionIncomplete:
+        pass  # the watch stopping the scan, which is what is being checked
     finally:
-        seen = _TIMEOUT_WATCH.stop()
+        seen = _TIMEOUT_WATCH.stop(outer)
         for module, seconds in saved:
             module.REGEX_TIMEOUT_SECONDS = seconds
-    if "timeout_probe" not in seen or not _timeouts_would_be_seen():
+    # Any timeout seen proves the warning arrives; on a busy machine a stock
+    # pattern can run out of its hundredth of a second before the probe does.
+    if not seen or not _timeouts_would_be_seen():
         raise RuntimeError(
             "A forced pattern timeout went unnoticed, so a scan cut short would be returned as complete. "
             "Check the 'presidio-analyzer' logger and the installed Presidio version."
@@ -297,18 +325,18 @@ def analyze(text: str, language: str = "en") -> list[RecognizerResult]:
     """
     if not _timeouts_would_be_seen():
         raise RuntimeError(
-            "Pattern timeouts would go unseen: the 'presidio-analyzer' logger is silenced below WARNING, "
-            "filtered, or has lost this package's handler."
+            "Pattern timeouts would go unseen: the 'presidio-analyzer' logger or this package's handler on it "
+            "is silenced below WARNING, filtered, removed or replaced."
         )
-    _TIMEOUT_WATCH.start()
+    outer = _TIMEOUT_WATCH.start()
     try:
         results = get_analyzer().analyze(text=text, language=language)
     finally:
-        timed_out = _TIMEOUT_WATCH.stop()
+        timed_out = _TIMEOUT_WATCH.stop(outer)
     if timed_out:
-        raise DetectionIncomplete(
-            f"Detection ran out of time on {len(timed_out)} pattern(s): {', '.join(sorted(set(timed_out)))}."
-        )
+        # Reached only when something between Presidio and here swallowed the
+        # watch's exception: the scan ran on, and its result is still partial.
+        raise DetectionIncomplete(_ran_out_of_time(timed_out))
     return results
 
 

@@ -120,8 +120,10 @@ def _api_error(err: ApiError):
 
 
 @app.errorhandler(DetectionIncomplete)
-def _detection_incomplete(_err: DetectionIncomplete):
+def _detection_incomplete(err: DetectionIncomplete):
     # A partial scan would send back text with identifiers still in it.
+    # The reason names a pattern, never the text.
+    app.logger.warning("Scan refused: %s", err)
     message = "The text could not be fully scanned in time, so nothing was returned. Send it in smaller parts."
     return jsonify({"error": message}), 422
 

@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import logging
 import os
@@ -15,6 +16,34 @@ SERVICE_DIR = ROOT / "presidio_service"
 sys.path.insert(0, str(SERVICE_DIR))
 
 from security_config import load_security_config  # noqa: E402
+
+
+def presidio_limits():
+    return {
+        name: loaded.REGEX_TIMEOUT_SECONDS
+        for name, loaded in sys.modules.items()
+        if name.startswith("presidio_analyzer") and hasattr(loaded, "REGEX_TIMEOUT_SECONDS")
+    }
+
+
+@contextlib.contextmanager
+def real_presidio_left_as_it_was():
+    """Undo what loading the app does to Presidio where the real one is installed.
+
+    Two things outlive the load: the time limits in Presidio's modules and the
+    handlers on its logger.
+    """
+    presidio_log = logging.getLogger("presidio-analyzer")
+    handlers = list(presidio_log.handlers)
+    limits = presidio_limits()
+    try:
+        yield
+    finally:
+        for handler in list(presidio_log.handlers):
+            if handler not in handlers:
+                presidio_log.removeHandler(handler)
+        for name, seconds in limits.items():
+            sys.modules[name].REGEX_TIMEOUT_SECONDS = seconds
 
 
 class SecurityConfigTests(unittest.TestCase):
@@ -89,6 +118,19 @@ class SecurityConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "went unnoticed"):
             self.load_app(self.valid_env(), timeouts_are_logged=False)
 
+    def test_the_service_applies_the_pattern_limit_it_was_given(self):
+        self.assertEqual(self.load_app(self.valid_env()).limit_set_at_startup, 10)
+        env = {**self.valid_env(), "PRESIDIO_PATTERN_SECONDS": "7"}
+        self.assertEqual(self.load_app(env).limit_set_at_startup, 7)
+
+    def test_loading_the_service_leaves_the_real_logger_and_limits_as_they_were(self):
+        presidio_log = logging.getLogger("presidio-analyzer")
+        handlers = list(presidio_log.handlers)
+        limits = presidio_limits()
+        self.load_app({**self.valid_env(), "PRESIDIO_PATTERN_SECONDS": "7"})
+        self.assertEqual(presidio_log.handlers, handlers)
+        self.assertEqual(presidio_limits(), limits)
+
     def test_app_and_ui_contain_no_deployable_default_credentials(self):
         app_source = (SERVICE_DIR / "app.py").read_text()
         template_source = (SERVICE_DIR / "templates" / "index.html").read_text()
@@ -152,6 +194,10 @@ class SecurityConfigTests(unittest.TestCase):
                 pass
 
         analyzer_module.AnalyzerEngine = AnalyzerEngine
+        # The service sets the per-pattern time limit wherever Presidio keeps
+        # one, and checks that module logs where the service listens.
+        analyzer_module.REGEX_TIMEOUT_SECONDS = 60
+        analyzer_module.logger = logging.getLogger("presidio-analyzer")
         analyzer_module.Pattern = Pattern
         analyzer_module.PatternRecognizer = PatternRecognizer
         analyzer_module.RecognizerResult = type("RecognizerResult", (), {})
@@ -164,6 +210,7 @@ class SecurityConfigTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
 
         with (
+            real_presidio_left_as_it_was(),
             patch.dict(os.environ, env, clear=True),
             patch.dict(
                 sys.modules,
@@ -180,6 +227,7 @@ class SecurityConfigTests(unittest.TestCase):
                 del sys.modules[name]
             spec.loader.exec_module(module)
 
+        module.limit_set_at_startup = analyzer_module.REGEX_TIMEOUT_SECONDS
         return module
 
 

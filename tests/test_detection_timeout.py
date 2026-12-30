@@ -1,7 +1,9 @@
 """A scan cut short by a pattern timeout is refused, never returned as if complete."""
 
+import contextlib
 import logging
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -24,6 +26,12 @@ from anonymize_data import (
 # Stock Presidio's own email pattern needs over a minute for this.
 SLOW = "Jane Roe, MRN 4471920. " + "a." * 9_900 + "@"
 QUICK = "Jane Roe, MRN 4471920."
+
+
+def log_a_timeout_and_carry_on():
+    """What a stand-in for Presidio does if it swallows the exception the watch raises."""
+    with contextlib.suppress(DetectionIncomplete):
+        logging.getLogger("presidio-analyzer").warning("Regex pattern '%s' timed out", "stand_in")
 
 
 class PatternTimeoutTest(unittest.TestCase):
@@ -50,13 +58,13 @@ class PatternTimeoutTest(unittest.TestCase):
             def analyze(self, text, language):
                 self.scans += 1
                 if self.scans == 2:
-                    logging.getLogger("presidio-analyzer").warning("Pattern %s timed out", "stand_in")
+                    logging.getLogger("presidio-analyzer").warning("Regex pattern '%s' timed out", "stand_in")
                 return []
 
         scanner = Scanner()
         with (
             mock.patch.object(core, "get_analyzer", return_value=scanner),
-            self.assertRaisesRegex(DetectionIncomplete, "stand_in"),
+            self.assertRaisesRegex(DetectionIncomplete, "pattern stand_in"),
         ):
             anonymize_medical_text("Seen 01/17/1992 by Jane Roe.")
         self.assertEqual(scanner.scans, 2)
@@ -69,6 +77,77 @@ class PatternTimeoutTest(unittest.TestCase):
             next(results)
         with self.assertRaises(DetectionIncomplete):
             batch.process_texts([QUICK, SLOW])
+
+    def test_a_scan_stops_at_the_first_pattern_that_runs_out(self):
+        # Two stock patterns run out of time on this text. Running both to the
+        # limit would make the refusal take twice as long.
+        with self.assertRaises(DetectionIncomplete) as refused:
+            extract_pii(SLOW)
+        self.assertEqual(str(refused.exception).count("pattern "), 1, str(refused.exception))
+
+    def test_a_scan_is_refused_even_if_the_exception_that_stops_it_is_swallowed(self):
+        class Scanner:
+            def analyze(self, text, language):
+                log_a_timeout_and_carry_on()
+                return []
+
+        with (
+            mock.patch.object(core, "get_analyzer", return_value=Scanner()),
+            self.assertRaisesRegex(DetectionIncomplete, "pattern stand_in"),
+        ):
+            core.analyze("Jane Roe")
+
+    def test_a_scan_started_inside_another_does_not_erase_the_outer_record(self):
+        # A log handler that de-identifies what it logs scans inside a scan.
+        class Scanner:
+            def analyze(self, text, language):
+                if text == "outer":
+                    log_a_timeout_and_carry_on()
+                    self.inner = core.analyze("inner")
+                return []
+
+        scanner = Scanner()
+        with (
+            mock.patch.object(core, "get_analyzer", return_value=scanner),
+            self.assertRaisesRegex(DetectionIncomplete, "pattern stand_in"),
+        ):
+            core.analyze("outer")
+        self.assertEqual(scanner.inner, [])
+
+    def test_a_timeout_on_one_thread_does_not_touch_a_scan_on_another(self):
+        quick_started, slow_logged, quick_done = threading.Event(), threading.Event(), threading.Event()
+
+        class Scanner:
+            def analyze(self, text, language):
+                if text == "quick":
+                    quick_started.set()
+                    slow_logged.wait(10)
+                else:
+                    log_a_timeout_and_carry_on()
+                    slow_logged.set()
+                    quick_done.wait(10)
+                return []
+
+        outcome = {}
+
+        def scan(text):
+            try:
+                outcome[text] = core.analyze(text)
+            except DetectionIncomplete as refused:
+                outcome[text] = refused
+            if text == "quick":
+                quick_done.set()
+
+        with mock.patch.object(core, "get_analyzer", return_value=Scanner()):
+            quick = threading.Thread(target=scan, args=("quick",))
+            quick.start()
+            self.assertTrue(quick_started.wait(10))
+            slow = threading.Thread(target=scan, args=("slow",))
+            slow.start()
+            quick.join(20)
+            slow.join(20)
+        self.assertEqual(outcome["quick"], [])
+        self.assertIsInstance(outcome["slow"], DetectionIncomplete)
 
     def test_the_scan_after_a_refused_one_is_unaffected(self):
         with self.assertRaises(DetectionIncomplete):
@@ -99,6 +178,33 @@ class PatternTimeoutTest(unittest.TestCase):
         self.addCleanup(log.addHandler, core._TIMEOUT_WATCH)
         with self.assertRaisesRegex(RuntimeError, "handler"):
             extract_pii(SLOW)
+
+    def test_a_watch_that_was_turned_down_or_filtered_is_refused(self):
+        watch = core._TIMEOUT_WATCH
+        watch.setLevel(logging.ERROR)
+        self.addCleanup(watch.setLevel, logging.WARNING)
+        with self.assertRaisesRegex(RuntimeError, "silenced"):
+            extract_pii(SLOW)
+        watch.setLevel(logging.WARNING)
+
+        def drop_everything(_record):
+            return False
+
+        watch.addFilter(drop_everything)
+        self.addCleanup(watch.removeFilter, drop_everything)
+        with self.assertRaisesRegex(RuntimeError, "filtered"):
+            extract_pii(SLOW)
+
+    def test_a_presidio_module_that_logs_somewhere_else_is_refused(self):
+        # The IBAN recognizer times out its own patterns and logs that itself.
+        from presidio_analyzer.predefined_recognizers.generic import iban_recognizer
+
+        with mock.patch.object(iban_recognizer, "logger", logging.getLogger("presidio-renamed")):
+            with self.assertRaisesRegex(RuntimeError, "replaced"):
+                extract_pii(QUICK)
+            with self.assertRaisesRegex(RuntimeError, "went unnoticed"):
+                confirm_timeouts_are_seen()
+        self.assertEqual(deidentify(QUICK), "[PERSON], [MEDICAL_RECORD_NUMBER].")
 
     def test_logging_switched_off_everywhere_is_refused(self):
         logging.disable(logging.CRITICAL)
@@ -133,18 +239,41 @@ class PatternTimeoutTest(unittest.TestCase):
             confirm_timeouts_are_seen()
 
     def test_the_check_fails_when_presidio_words_the_warning_differently(self):
-        class Reworded:
-            def debug(self, *args, **kwargs):
-                pass
+        log = logging.getLogger("presidio-analyzer")
+        as_before = log.warning
 
-            def warning(self, message, *args, **kwargs):
-                logging.getLogger("presidio-analyzer").warning("Pattern %s was skipped", *args[:1])
+        def reworded(message, *args, **kwargs):
+            as_before("Pattern %s was skipped", *args[:1])
 
-        with (
-            mock.patch.object(pattern_recognizer, "logger", Reworded()),
-            self.assertRaisesRegex(RuntimeError, "went unnoticed"),
-        ):
+        with mock.patch.object(log, "warning", reworded), self.assertRaisesRegex(RuntimeError, "went unnoticed"):
             confirm_timeouts_are_seen()
+
+    def test_other_warnings_from_presidio_do_not_refuse_a_scan(self):
+        class Scanner:
+            def analyze(self, text, language):
+                logging.getLogger("presidio-analyzer").warning("Entity %s has no recognizer in language %s", "X", "en")
+                return ["found"]
+
+        with mock.patch.object(core, "get_analyzer", return_value=Scanner()):
+            self.assertEqual(core.analyze(QUICK), ["found"])
+
+    def test_the_check_puts_the_limit_back_when_the_scan_itself_fails(self):
+        class Broken:
+            def analyze(self, **_):
+                raise OSError("model file unreadable")
+
+        set_pattern_timeout(9)
+        with mock.patch.object(core, "get_analyzer", return_value=Broken()), self.assertRaises(OSError):
+            confirm_timeouts_are_seen()
+        self.assertEqual(pattern_recognizer.REGEX_TIMEOUT_SECONDS, 9)
+        self.assertEqual(deidentify(QUICK), "[PERSON], [MEDICAL_RECORD_NUMBER].")
+
+    def test_setting_a_limit_fails_when_no_presidio_module_keeps_one(self):
+        # A Presidio release that moved the constant would otherwise keep its own limit, unannounced.
+        with mock.patch.object(core, "_timeout_holders", return_value=[]), self.assertRaisesRegex(
+            RuntimeError, "none was set"
+        ):
+            set_pattern_timeout(5)
 
     def test_the_timeout_must_be_positive(self):
         for seconds in (0, -1):
