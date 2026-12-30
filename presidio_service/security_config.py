@@ -13,6 +13,11 @@ class SecurityConfig:
     session_secret: str
     username: str
     password_hash: str
+    # Optional deployment settings; see README "Optional settings".
+    session_hours: int = 8
+    trusted_proxies: int = 1
+    max_text_chars: int = 100_000
+    frame_ancestors: str = "'none'"
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -20,6 +25,25 @@ def _required(env: Mapping[str, str], name: str) -> str:
     if not value:
         raise RuntimeError(f"{name} must be set before the service starts.")
     return value
+
+
+def _optional_int(env: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    if not raw.isdigit() or not low <= int(raw) <= high:
+        raise RuntimeError(f"{name} must be a whole number from {low} to {high}.")
+    return int(raw)
+
+
+def _frame_ancestors(env: Mapping[str, str]) -> str:
+    raw = env.get("PRESIDIO_FRAME_ANCESTORS", "").strip()
+    if not raw:
+        return "'none'"
+    # The value goes into a response header, so accept only CSP source tokens.
+    if not all(re.fullmatch(r"'self'|https://[A-Za-z0-9*.-]+(?::\d+)?", token) for token in raw.split()):
+        raise RuntimeError("PRESIDIO_FRAME_ANCESTORS must be a space-separated list of 'self' or https:// origins.")
+    return raw
 
 
 def _validate_password_hash(password_hash: str) -> None:
@@ -76,4 +100,8 @@ def load_security_config(env: Mapping[str, str] | None = None) -> SecurityConfig
         session_secret=session_secret,
         username=username,
         password_hash=password_hash,
+        session_hours=_optional_int(source, "PRESIDIO_SESSION_HOURS", 8, 1, 24 * 30),
+        trusted_proxies=_optional_int(source, "PRESIDIO_TRUSTED_PROXIES", 1, 0, 5),
+        max_text_chars=_optional_int(source, "PRESIDIO_MAX_TEXT_CHARS", 100_000, 1_000, 1_000_000),
+        frame_ancestors=_frame_ancestors(source),
     )

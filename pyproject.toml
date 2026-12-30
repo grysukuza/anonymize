@@ -25,7 +25,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "S", "C90"]
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["anonymize_data", "security_config", "app", "corpus"]
+known-first-party = ["anonymize_data", "security_config", "throttle", "app", "corpus"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

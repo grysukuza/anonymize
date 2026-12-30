@@ -1,0 +1,61 @@
+"""Optional deployment settings in security_config. Needs only Werkzeug."""
+
+from pathlib import Path
+import sys
+import unittest
+
+from werkzeug.security import generate_password_hash
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "presidio_service"))
+
+from security_config import load_security_config  # noqa: E402
+
+BASE = {
+    "PRESIDIO_SESSION_SECRET": "s" * 48,
+    "PRESIDIO_USERNAME": "operator",
+    "PRESIDIO_PASSWORD_HASH": generate_password_hash("correct horse battery staple"),
+}
+
+
+class OptionalSettingsTest(unittest.TestCase):
+    def test_defaults_apply_when_nothing_is_set(self):
+        config = load_security_config(BASE)
+        self.assertEqual(config.session_hours, 8)
+        self.assertEqual(config.trusted_proxies, 1)
+        self.assertEqual(config.max_text_chars, 100_000)
+        self.assertEqual(config.frame_ancestors, "'none'")
+
+    def test_valid_values_are_read(self):
+        config = load_security_config(
+            {
+                **BASE,
+                "PRESIDIO_SESSION_HOURS": "2",
+                "PRESIDIO_TRUSTED_PROXIES": "0",
+                "PRESIDIO_MAX_TEXT_CHARS": "5000",
+                "PRESIDIO_FRAME_ANCESTORS": "'self' https://replit.com https://*.replit.dev",
+            }
+        )
+        self.assertEqual(
+            (config.session_hours, config.trusted_proxies, config.max_text_chars), (2, 0, 5000)
+        )
+        self.assertEqual(config.frame_ancestors, "'self' https://replit.com https://*.replit.dev")
+
+    def test_out_of_range_or_malformed_numbers_stop_startup(self):
+        for name, value in [
+            ("PRESIDIO_SESSION_HOURS", "0"),
+            ("PRESIDIO_SESSION_HOURS", "forever"),
+            ("PRESIDIO_TRUSTED_PROXIES", "9"),
+            ("PRESIDIO_TRUSTED_PROXIES", "-1"),
+            ("PRESIDIO_MAX_TEXT_CHARS", "10"),
+        ]:
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(RuntimeError, name):
+                load_security_config({**BASE, name: value})
+
+    def test_frame_ancestors_rejects_anything_but_csp_sources(self):
+        for value in ("*", "http://insecure.example", "https://ok.example; script-src *", "'unsafe-inline'"):
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "PRESIDIO_FRAME_ANCESTORS"):
+                load_security_config({**BASE, "PRESIDIO_FRAME_ANCESTORS": value})
+
+
+if __name__ == "__main__":
+    unittest.main()

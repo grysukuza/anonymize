@@ -34,6 +34,18 @@ Use your platform's secret manager in production. Do not commit these values or
 put them in a client-side bundle. `PRESIDIO_SESSION_SECRET` must be at least 32
 characters; `PRESIDIO_PASSWORD_HASH` must be a Werkzeug scrypt or PBKDF2 hash.
 
+## Optional settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `ANONYMIZE_HASH_KEY` | random per process | Secret key behind `hash` tokens and `replace` values. Set it when the same input must give the same output after a restart (for example to join records). Without it nobody outside the process can reproduce the output, but it changes on every restart. |
+| `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts. 1 to 720. |
+| `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. Set `0` when clients connect to the service directly. |
+| `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. A 100,000-character note takes a few seconds. |
+| `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame, as `'self'` or `https://` origins separated by spaces. The default refuses all framing. |
+
+A malformed value stops the service at startup.
+
 ## Running the Service
 
 For development/testing:
@@ -88,8 +100,9 @@ Known limits:
   dates, and durations such as "3 days" as dates.
 - Detection time grows with the text. Presidio gives each pattern 60 seconds
   and then carries on without it, and one of its own email patterns can take
-  that long on about 20 KB of dotted text ("a.a.a."). Keep requests small
-  until the service refuses such input.
+  that long on about 20 KB of dotted text ("a.a.a."). The service refuses
+  text over `PRESIDIO_MAX_TEXT_CHARS`; it does not yet refuse a request whose
+  pattern ran out of time.
 
 ## Batches
 
@@ -104,6 +117,21 @@ for anonymizing text.
 
 ## API
 
+Every `POST` except `/logout` takes a JSON object with
+`Content-Type: application/json`. Every error is JSON, `{"error": "..."}`:
+
+| Status | When |
+|---|---|
+| 400 | Missing or wrongly typed field, unknown `method` or `lang` |
+| 401 | Not logged in, or wrong username or password |
+| 413 | `text` longer than `PRESIDIO_MAX_TEXT_CHARS` |
+| 415 | Body not sent as JSON |
+| 429 | Too many failed logins; `Retry-After` gives the wait in seconds |
+
+Five wrong passwords from one address, or twenty for one username, pause
+logins for that address or username for five minutes. Responses are sent with
+`Cache-Control: no-store`.
+
 ### Health Check
 GET /health
 
@@ -111,6 +139,17 @@ Response:
 ```json
 { "status": "ok" }
 ```
+
+### Log in
+POST /login
+
+Request JSON:
+```json
+{ "username": "your-admin-username", "password": "..." }
+```
+
+The response sets the session cookie that the endpoints below require.
+`POST /logout` ends the session and `GET /session` reports it.
 
 ### Anonymize Text
 POST /anonymize
@@ -122,16 +161,10 @@ Request JSON:
 
 Response JSON:
 ```json
-{ "text": "<PII>" }
+{ "text": "Patient <PII> was seen at <PII>." }
 ```
 
-### OpenMed-style PII Endpoints
-
-These endpoints mirror the API surface of
-[`maziyarpanahi/openmed`](https://github.com/maziyarpanahi/openmed),
-backed here by Presidio. Both require an authenticated session (`POST /login`).
-
-#### Extract PII
+### Extract PII
 POST /pii/extract
 
 Request JSON:
@@ -147,7 +180,7 @@ Response JSON:
 ] }
 ```
 
-#### De-identify
+### De-identify
 POST /pii/deidentify
 
 Request JSON (`method` is one of `mask`, `replace`, `hash`, `shift_dates`):
@@ -159,6 +192,13 @@ Response JSON:
 ```json
 { "text": "[PERSON] born 06/30/1980", "method": "shift_dates" }
 ```
+
+`date_shift_days` must be between -36500 and 36500. With `0`, or for a date
+the service cannot parse, the date is masked instead of shifted.
+
+The extract and de-identify endpoints follow the API of
+[`maziyarpanahi/openmed`](https://github.com/maziyarpanahi/openmed), backed
+here by Presidio.
 
 ## Client Example
 
@@ -199,5 +239,5 @@ docker build -f presidio_service/Dockerfile -t presidio-service .
 docker run --env-file /secure/path/presidio.env -p 5000:5000 presidio-service
 ```
 
-The env file must define the three variables above and remain outside the image
-and source repository.
+The env file must define the three required variables above and remain outside
+the image and source repository. The container runs as an unprivileged user.
