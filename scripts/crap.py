@@ -7,8 +7,11 @@ to break something unnoticed.
 Complexity comes from radon. Coverage comes from coverage.py's per-function
 figures, which count the statements inside a function and not its ``def``
 line (that line runs at import, so counting it would credit a function that
-was never called). Lines excluded with "pragma: no cover" count as missed.
-Nested functions and methods are scored on their own.
+was never called). For the same reason a function whose body sits on its
+``def`` line counts as untested: put the body on its own line to have it
+measured. Lines excluded with "pragma: no cover" count as missed. Methods,
+nested functions and the methods of classes defined inside functions are
+scored on their own. Lambdas are not scored.
 
 The gate fails closed with exit code 2: a source file with no coverage data
 or that does not parse, a function one tool sees and the other does not, or
@@ -22,6 +25,7 @@ Usage (from the directory the tests ran in):
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import defaultdict
 from collections.abc import Iterator
 import json
@@ -39,30 +43,35 @@ class CannotScore(Exception):
     """The inputs do not let every function be scored."""
 
 
-def _functions(block, prefix: str = "") -> Iterator[tuple[str, int, int]]:
-    """Yield (qualified name, line, complexity) for a radon function and its closures."""
-    name = prefix + block.name
-    yield name, block.lineno, block.complexity
-    for closure in block.closures:
-        yield from _functions(closure, name + ".")
+def _own_complexity(node: ast.AST) -> int:
+    visitor = ComplexityVisitor()
+    visitor.visit(node)
+    return visitor.functions[0].complexity
 
 
-def _classes(block, prefix: str = "") -> Iterator[tuple[str, int, int]]:
-    name = prefix + block.name
-    for method in block.methods:
-        yield from _functions(method, name + ".")
-    for inner in block.inner_classes:
-        yield from _classes(inner, name + ".")
+def complexities(source: str) -> list[tuple[str, int, int, bool]]:
+    """Return (qualified name, line, complexity, measurable) for every function.
 
+    Functions are found at any depth: methods, closures, and the methods of a
+    class defined inside a function. ``measurable`` is False when the body
+    starts on the ``def`` line, which line coverage cannot tell from the
+    definition itself.
+    """
+    found: list[tuple[str, int, int, bool]] = []
 
-def complexities(source: str) -> list[tuple[str, int, int]]:
-    """Return (qualified name, line, complexity) for every function, method and closure."""
-    visitor = ComplexityVisitor.from_code(source)
-    found: list[tuple[str, int, int]] = []
-    for function in visitor.functions:
-        found.extend(_functions(function))
-    for cls in visitor.classes:
-        found.extend(_classes(cls))
+    def walk(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = prefix + child.name
+                measurable = child.body[0].lineno > child.lineno
+                found.append((name, child.lineno, _own_complexity(child), measurable))
+                walk(child, name + ".")
+            elif isinstance(child, ast.ClassDef):
+                walk(child, prefix + child.name + ".")
+            else:
+                walk(child, prefix)
+
+    walk(ast.parse(source), "")
     return found
 
 
@@ -98,7 +107,9 @@ def _first_line(function: dict) -> int:
     return function.get("start_line") or min(lines, default=0)
 
 
-def _pair_up(path: Path, found: list[tuple[str, int, int]], measured: dict) -> Iterator[tuple[str, int, int, dict]]:
+def _pair_up(
+    path: Path, found: list[tuple[str, int, int, bool]], measured: dict
+) -> Iterator[tuple[str, int, int, bool, dict]]:
     """Match radon's functions to coverage.py's, by name and then by order.
 
     Two functions may share a name (a property and its setter, an overload, a
@@ -109,9 +120,9 @@ def _pair_up(path: Path, found: list[tuple[str, int, int]], measured: dict) -> I
     for key, function in measured.items():
         if key:  # the empty key holds module-level code
             by_name[key.partition("@")[0]].append(function)
-    radon_by_name: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    for name, line, complexity in found:
-        radon_by_name[name].append((line, complexity))
+    radon_by_name: dict[str, list[tuple[int, int, bool]]] = defaultdict(list)
+    for name, line, complexity, measurable in found:
+        radon_by_name[name].append((line, complexity, measurable))
 
     names = set(by_name) | set(radon_by_name)
     unmatched = sorted(name for name in names if len(by_name[name]) != len(radon_by_name[name]))
@@ -119,8 +130,8 @@ def _pair_up(path: Path, found: list[tuple[str, int, int]], measured: dict) -> I
         raise CannotScore(f"{path}: radon and coverage.py disagree about these functions: {unmatched}")
     for name, radon_functions in radon_by_name.items():
         in_line_order = sorted(by_name[name], key=_first_line)
-        for (line, complexity), function in zip(sorted(radon_functions), in_line_order, strict=True):
-            yield name, line, complexity, function
+        for (line, complexity, measurable), function in zip(sorted(radon_functions), in_line_order, strict=True):
+            yield name, line, complexity, measurable, function
 
 
 def function_scores(paths: list[str], coverage: dict) -> list[tuple[float, int, float, str]]:
@@ -143,9 +154,10 @@ def function_scores(paths: list[str], coverage: dict) -> list[tuple[float, int, 
                 f"{path}: no per-function coverage data. Run from the directory the tests ran in, "
                 "with a coverage.py that reports functions in its JSON."
             )
-        for name, line, cc, function in _pair_up(path, found, file_data["functions"]):
+        for name, line, cc, measurable, function in _pair_up(path, found, file_data["functions"]):
             try:
-                share = _coverage_of(function)
+                # A body on the def line runs at import; it counts as untested.
+                share = _coverage_of(function) if measurable else 0.0
             except (KeyError, TypeError) as error:
                 raise CannotScore(f"{path}: unexpected coverage data for {name}: {error!r}") from error
             scores.append((cc**2 * (1 - share) ** 3 + cc, cc, share, f"{path}:{line} {name}"))
