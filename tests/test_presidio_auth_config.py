@@ -139,6 +139,7 @@ class SecurityConfigTests(unittest.TestCase):
         analyzer_module.AnalyzerEngine = AnalyzerEngine
         analyzer_module.Pattern = Pattern
         analyzer_module.PatternRecognizer = PatternRecognizer
+        analyzer_module.RecognizerResult = type("RecognizerResult", (), {})
         enhancers_module.LemmaContextAwareEnhancer = LemmaContextAwareEnhancer
         anonymizer_module.AnonymizerEngine = AnonymizerEngine
         anonymizer_module.OperatorConfig = OperatorConfig
