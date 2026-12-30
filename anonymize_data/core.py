@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
-import random
+import hmac
 import re
+import threading
 
-from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
+from presidio_analyzer import AnalyzerEngine
+from presidio_analyzer.context_aware_enhancers import LemmaContextAwareEnhancer
 from presidio_anonymizer import AnonymizerEngine, OperatorConfig
+
+from .keys import pseudonym_key
+from .recognizers import build_safe_harbor_recognizers
 
 # Heuristic pattern list for very rare/traceable conditions; remove from output.
 RARE_DISEASE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -29,33 +35,6 @@ class _DateShiftConfig:
     max_days: int = 30
 
 
-class HospitalRecognizer(PatternRecognizer):
-    def __init__(self) -> None:
-        patterns = [
-            Pattern(
-                name="hospital_pattern",
-                regex=(
-                    r"\b(?:General Hospital|St\. Mary's Hospital|City Clinic"
-                    r"|Northwestern Memorial Hospital|University of Chicago)\b"
-                ),
-                score=0.85,
-            )
-        ]
-        super().__init__(supported_entity="HOSPITAL", patterns=patterns)
-
-
-class MedicalRecordRecognizer(PatternRecognizer):
-    def __init__(self) -> None:
-        patterns = [
-            Pattern(
-                name="mrn_pattern",
-                regex=r"\b(?:MRN|Medical Record Number)[:#\s-]*[A-Z0-9]{6,12}\b",
-                score=0.9,
-            )
-        ]
-        super().__init__(supported_entity="MEDICAL_RECORD_NUMBER", patterns=patterns)
-
-
 def _remove_rare_disease_terms(text: str) -> str:
     cleaned = text
     for pattern in RARE_DISEASE_PATTERNS:
@@ -66,8 +45,11 @@ def _remove_rare_disease_terms(text: str) -> str:
 def _shift_dates(text: str, config: _DateShiftConfig) -> str:
     """Apply deterministic date shifting to reduce linkage risk while keeping chronology."""
 
-    rng = random.Random(int(hashlib.sha256(config.seed.encode("utf-8")).hexdigest(), 16))  # noqa: S311  (derives a date offset, not a secret)
-    shift_days = rng.randint(config.min_days, config.max_days)
+    # Keyed, so the offset can't be recomputed from the public seed, and never
+    # zero, which would leave every date as it was.
+    offsets = [d for d in range(config.min_days, config.max_days + 1) if d != 0]
+    digest = hmac.new(pseudonym_key(), config.seed.encode("utf-8"), hashlib.sha256).hexdigest()
+    shift_days = offsets[int(digest, 16) % len(offsets)]
 
     def _replace(match: re.Match[str]) -> str:
         raw = match.group(0)
@@ -76,7 +58,7 @@ def _shift_dates(text: str, config: _DateShiftConfig) -> str:
                 parsed = datetime.strptime(raw, fmt)
                 shifted = parsed + timedelta(days=shift_days)
                 return shifted.strftime(fmt)
-            except ValueError:
+            except (ValueError, OverflowError):  # not this format, or too near year 9999 to shift
                 continue
         return raw
 
@@ -86,7 +68,8 @@ def _shift_dates(text: str, config: _DateShiftConfig) -> str:
 def _build_operators() -> dict[str, OperatorConfig]:
     return {
         "DEFAULT": OperatorConfig("replace", {"new_value": "<REDACTED>"}),
-        "PHONE_NUMBER": OperatorConfig("mask", {"masking_char": "*", "chars_to_mask": 4, "from_end": True}),
+        # The whole number: masking the last four digits left the area code and exchange.
+        "PHONE_NUMBER": OperatorConfig("replace", {"new_value": "[PHONE_REDACTED]"}),
         "EMAIL_ADDRESS": OperatorConfig("redact", {}),
         "PERSON": OperatorConfig("replace", {"new_value": "Patient"}),
         "DATE_TIME": OperatorConfig("replace", {"new_value": "[DATE_SHIFTED]"}),
@@ -106,13 +89,46 @@ def _build_operators() -> dict[str, OperatorConfig]:
 
 
 def _register_custom_recognizers(analyzer: AnalyzerEngine) -> None:
-    for recognizer in (HospitalRecognizer(), MedicalRecordRecognizer()):
+    for recognizer in build_safe_harbor_recognizers():
         analyzer.registry.add_recognizer(recognizer)
 
 
+class _BisectingContextEnhancer(LemmaContextAwareEnhancer):
+    """Presidio's context enhancer with a binary search for the matched token.
+
+    The stock lookup walks every token of the document for every detection, so
+    a 77,000-character note with 2,500 detections spent half its time there.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._local = threading.local()
+
+    def enhance_using_context(self, *args, **kwargs):
+        try:
+            return super().enhance_using_context(*args, **kwargs)
+        finally:
+            # Don't keep the last document alive between requests.
+            self._local.__dict__.clear()
+
+    def _find_index_of_match_token(self, word, start, tokens, tokens_indices) -> int:
+        local = self._local
+        if getattr(local, "tokens", None) is not tokens:
+            local.tokens = tokens
+            local.token_ends = [index + len(token) for index, token in zip(tokens_indices, tokens, strict=True)]
+        # The first token that ends after ``start`` is the one covering it.
+        position = bisect_right(local.token_ends, start)
+        if position == len(local.token_ends):
+            raise ValueError(f"Did not find word '{word}' in the list of tokens although it is expected to be found")
+        return position
+
+
 def build_analyzer() -> AnalyzerEngine:
-    """Build an AnalyzerEngine with the project's custom medical recognizers registered."""
-    analyzer = AnalyzerEngine()
+    """Build an AnalyzerEngine with the project's recognizers registered."""
+    # spaCy's parser stays on. Presidio never reads the parse, but the entity
+    # recognizer respects the sentence boundaries it sets: without it, 41 of
+    # 7,743 test notes got different detections and one lost a name.
+    analyzer = AnalyzerEngine(context_aware_enhancer=_BisectingContextEnhancer())
     _register_custom_recognizers(analyzer)
     return analyzer
 
