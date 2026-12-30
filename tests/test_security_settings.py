@@ -56,10 +56,17 @@ class OptionalSettingsTest(unittest.TestCase):
                 load_security_config({**BASE, name: value})
 
     def test_frame_ancestors_accepts_none_spelled_out_and_ports(self):
-        for value in ("'none'", "https://ok.example:8443", "'self' https://*.ok.example"):
+        for value in ("'none'", "https://ok.example:8443", "'self' https://*.ok.example", "https://localhost:5000"):
             with self.subTest(value=value):
                 config = load_security_config({**BASE, "PRESIDIO_FRAME_ANCESTORS": value})
                 self.assertEqual(config.frame_ancestors, value)
+
+    def test_frame_ancestors_reach_the_header_separated_by_plain_spaces(self):
+        for separator in ("\n", "\t", "\x0b", "\u00a0", "\u2028", "\x85", "   "):
+            with self.subTest(separator=repr(separator)):
+                value = f" https://a.example{separator}https://b.example "
+                config = load_security_config({**BASE, "PRESIDIO_FRAME_ANCESTORS": value})
+                self.assertEqual(config.frame_ancestors, "https://a.example https://b.example")
 
     def test_frame_ancestors_rejects_anything_but_csp_sources(self):
         for value in (
@@ -72,6 +79,9 @@ class OptionalSettingsTest(unittest.TestCase):
             "https://ok.example; script-src *",
             "'unsafe-inline'",
             "'none' https://ok.example",
+            # Full-width digits: \d would accept them.
+            "https://a.example:\uff14\uff14\uff13",
+            "https://localhost.",
         ):
             with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "PRESIDIO_FRAME_ANCESTORS"):
                 load_security_config({**BASE, "PRESIDIO_FRAME_ANCESTORS": value})

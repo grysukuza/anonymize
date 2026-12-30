@@ -283,6 +283,12 @@ def login():
     if not isinstance(username, str) or not isinstance(password, str) or len(password) > MAX_PASSWORD_CHARS:
         raise ApiError(401, "Invalid username or password.")
 
+    # No stored credential can hold half a surrogate pair, so there is nothing
+    # to check. Refused before anything is counted: counting it would let a
+    # request that costs no hash add a username to the limiter's table.
+    if not (_is_utf8(username) and _is_utf8(password)):
+        raise ApiError(401, "Invalid username or password.")
+
     # Each attempt is counted before its password is checked, so guesses sent
     # at the same moment cannot all slip under the limit. Only a correct
     # password takes its count back; an attempt that fails for any reason,
@@ -298,11 +304,8 @@ def login():
         ip_throttle.undo(ip_key)
         return _too_many_attempts(wait)
 
-    # No stored credential can hold half a surrogate pair. The hash runs for
-    # every other username, known or not, so the response time does not
-    # reveal which usernames exist.
-    if not (_is_utf8(username) and _is_utf8(password)):
-        raise ApiError(401, "Invalid username or password.")
+    # The hash runs for every username, known or not, so the response time
+    # does not reveal which usernames exist.
     username_ok = hmac.compare_digest(username.encode("utf-8"), security_config.username.encode("utf-8"))
     password_ok = check_password_hash(security_config.password_hash, password)
     if not (username_ok and password_ok):

@@ -38,18 +38,21 @@ def _optional_int(env: Mapping[str, str], name: str, default: int, low: int, hig
 
 
 def _frame_ancestors(env: Mapping[str, str]) -> str:
-    raw = env.get("PRESIDIO_FRAME_ANCESTORS", "").strip()
-    if not raw or raw == "'none'":
+    tokens = env.get("PRESIDIO_FRAME_ANCESTORS", "").split()
+    if not tokens or tokens == ["'none'"]:
         return "'none'"
     # The value goes into a response header, so accept only CSP source tokens:
-    # 'self', or an https origin whose host may start with one "*." label.
+    # 'self', or an https origin whose host is localhost or a dotted name that
+    # may start with one "*." label.
     label = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
-    origin = rf"https://(?:\*\.)?{label}(?:\.{label})+(?::\d{{1,5}})?"
-    if not all(re.fullmatch(rf"'self'|{origin}", token) for token in raw.split()):
+    origin = rf"https://(?:localhost|(?:\*\.)?{label}(?:\.{label})+)(?::[0-9]{{1,5}})?"
+    if not all(re.fullmatch(rf"'self'|{origin}", token) for token in tokens):
         raise RuntimeError(
             "PRESIDIO_FRAME_ANCESTORS must be 'none', or a space-separated list of 'self' and https:// origins."
         )
-    return raw
+    # Joined with plain spaces: a newline or other separator between tokens
+    # must not reach the header.
+    return " ".join(tokens)
 
 
 def _validate_password_hash(password_hash: str) -> None:

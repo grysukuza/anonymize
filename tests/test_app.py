@@ -314,11 +314,28 @@ def test_a_successful_login_leaves_other_addresses_failures_counted(client):
 
 
 @pytest.mark.parametrize("field", ["username", "password"])
-def test_half_a_surrogate_pair_in_a_login_is_a_counted_401(client, field):
-    body = {"username": USERNAME, "password": PASSWORD, field: "\ud800"}
-    for _ in range(5):
+def test_half_a_surrogate_pair_in_a_login_is_a_401_that_adds_nothing_to_the_limiter(client, field):
+    # Nothing is hashed for it, so it must not be a free way to fill the table.
+    for n in range(8):
+        body = {"username": f"user-{n}", "password": PASSWORD, field: f"{n}\ud800"}
         assert client.post("/login", json=body).status_code == 401
-    assert client.post("/login", json=body).status_code == 429
+    assert len(app_module.username_throttle._failures) == 0
+    assert len(app_module.ip_throttle._failures) == 0
+
+
+def test_made_up_usernames_cannot_push_a_paused_username_out(client, monkeypatch):
+    small = app_module.LoginThrottle(max_failures=20, window_seconds=300, max_keys=30)
+    monkeypatch.setattr(app_module, "username_throttle", small)
+    for n in range(20):
+        assert _login_from(client, f"203.0.113.{n // 4}", "wrong").status_code == 401
+    for n in range(60):
+        res = client.post(
+            "/login",
+            json={"username": f"made-up-{n}", "password": "x"},
+            headers={"X-Forwarded-For": f"198.51.100.{n}"},
+        )
+        assert res.status_code == (401 if n < 29 else 429), n
+    assert _login_from(client, "192.0.2.7", PASSWORD).status_code == 429
 
 
 def test_successful_login_clears_the_failure_count(client):

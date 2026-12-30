@@ -41,7 +41,7 @@ characters; `PRESIDIO_PASSWORD_HASH` must be a Werkzeug scrypt or PBKDF2 hash.
 | `ANONYMIZE_HASH_KEY` | random per process | Secret key behind `hash` tokens and `replace` values. Set it when the same input must give the same output after a restart (for example to join records). Without it nobody outside the process can reproduce the output, but it changes on every restart. |
 | `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts, counted from sign-in. Using the service does not extend it. 1 to 720. |
 | `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. **Set `0` when clients connect to the service directly**: with `1` and no proxy, a client can write those headers itself, which gets it past the per-address login limit (the per-username limit still holds) and marks its own cookie `Secure` over plain HTTP. |
-| `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. A 100,000-character note takes a few seconds. |
+| `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. An ordinary 100,000-character note takes a few seconds. Thousands of emoji in a row with no space between them can take minutes (issue #24); the worker timeout ends such a request with nothing returned. |
 | `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame: `'none'`, or `'self'` and `https://` origins separated by spaces. A host may start with `*.`. The default refuses all framing. |
 
 A malformed value stops the service at startup.
@@ -139,6 +139,10 @@ moment cannot get past the limit.
 
 - The counts are kept per worker process (and per instance on an autoscaled
   host), so the real ceiling is the limit times the number of workers.
+- Each worker remembers at most 10,000 addresses and 10,000 usernames with
+  recent failures. When one of those lists is full, an address or username
+  not yet on it is refused until an entry expires. Nothing is forgotten to
+  make room, so a flood of made-up usernames cannot push a paused one out.
 - The per-username limit is what holds against an attacker with many
   addresses. Its cost: anyone who knows the username can keep its login
   paused by failing on purpose, about four requests a minute. Sessions already

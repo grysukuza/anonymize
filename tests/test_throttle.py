@@ -80,7 +80,52 @@ class LoginThrottleTest(unittest.TestCase):
     def test_key_count_is_bounded(self):
         for i in range(50):
             self.throttle.begin(f"key-{i}")
-        self.assertLessEqual(len(self.throttle._failures), 4)
+        self.assertEqual(len(self.throttle._failures), 4)
+
+    def test_a_flood_of_new_keys_cannot_push_a_paused_key_out(self):
+        for _ in range(3):
+            self.throttle.begin("target")
+        self.now += 10
+        refused = [self.throttle.begin(f"flood-{i}") for i in range(50)]
+        self.assertEqual(refused[:3], [0, 0, 0])
+        # The table is full; the first slot frees when the target's window ends.
+        self.assertEqual(set(refused[3:]), {50})
+        self.assertEqual(self.throttle.retry_after("target"), 50)
+        self.assertEqual(self.throttle.begin("target"), 50)
+
+    def test_a_key_already_counted_is_still_counted_when_the_table_is_full(self):
+        for key in ("a", "b", "c", "d"):
+            self.throttle.begin(key)
+        self.assertGreater(self.throttle.begin("new"), 0)
+        self.assertEqual(self.throttle.begin("b"), 0)
+        self.assertEqual(len(self.throttle._failures["b"]), 2)
+
+    def test_expired_keys_make_room(self):
+        for key in ("a", "b", "c", "d"):
+            self.throttle.begin(key)
+        self.now += 30
+        self.assertEqual(self.throttle.begin("new"), 30)
+        self.now += 30
+        self.assertEqual(self.throttle.begin("new"), 0)
+        self.assertEqual(list(self.throttle._failures), ["new"])
+
+    def test_undo_and_reset_make_room_at_once(self):
+        for key in ("a", "b", "c", "d"):
+            self.throttle.begin(key)
+        self.assertGreater(self.throttle.begin("new"), 0)
+        self.throttle.undo("a")
+        self.assertEqual(self.throttle.begin("new"), 0)
+        self.throttle.reset("b")
+        self.assertEqual(self.throttle.begin("newer"), 0)
+
+    def test_a_full_table_is_swept_once_per_expiry_not_once_per_refusal(self):
+        for key in ("a", "b", "c", "d"):
+            self.throttle.begin(key)
+        self.throttle.begin("new")
+        first = self.throttle._full_until
+        self.now += 5
+        self.assertEqual(self.throttle.begin("newer"), 55)
+        self.assertEqual(self.throttle._full_until, first)
 
 
 if __name__ == "__main__":
