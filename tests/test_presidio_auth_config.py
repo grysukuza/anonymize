@@ -1,4 +1,5 @@
 import importlib.util
+import logging
 import os
 from pathlib import Path
 import sys
@@ -83,6 +84,11 @@ class SecurityConfigTests(unittest.TestCase):
             state.get_json(), {"authenticated": True, "username": "operator"}
         )
 
+    def test_the_service_does_not_start_when_a_forced_pattern_timeout_goes_unnoticed(self):
+        self.load_app(self.valid_env())
+        with self.assertRaisesRegex(RuntimeError, "went unnoticed"):
+            self.load_app(self.valid_env(), timeouts_are_logged=False)
+
     def test_app_and_ui_contain_no_deployable_default_credentials(self):
         app_source = (SERVICE_DIR / "app.py").read_text()
         template_source = (SERVICE_DIR / "templates" / "index.html").read_text()
@@ -104,7 +110,7 @@ class SecurityConfigTests(unittest.TestCase):
         )
 
     @staticmethod
-    def load_app(env):
+    def load_app(env, *, timeouts_are_logged=True):
         analyzer_module = types.ModuleType("presidio_analyzer")
         enhancers_module = types.ModuleType("presidio_analyzer.context_aware_enhancers")
         anonymizer_module = types.ModuleType("presidio_anonymizer")
@@ -117,6 +123,15 @@ class SecurityConfigTests(unittest.TestCase):
             def __init__(self, *args, **kwargs):
                 self.registry = _Registry()
                 self.nlp_engine = types.SimpleNamespace(nlp={})
+
+            def analyze(self, text, language, ad_hoc_recognizers=()):
+                # The service's startup probe is a pattern that cannot finish.
+                # This is the warning Presidio logs when it gives up on one.
+                if ad_hoc_recognizers and timeouts_are_logged:
+                    logging.getLogger("presidio-analyzer").warning(
+                        "Regex pattern '%s' timed out after %s seconds, skipping.", "timeout_probe", 0.01
+                    )
+                return []
 
         class LemmaContextAwareEnhancer:
             pass
@@ -159,6 +174,10 @@ class SecurityConfigTests(unittest.TestCase):
                 },
             ),
         ):
+            # The app must build on the stand-ins above even when another test
+            # has already imported the package against real Presidio.
+            for name in [name for name in sys.modules if name.split(".")[0] == "anonymize_data"]:
+                del sys.modules[name]
             spec.loader.exec_module(module)
 
         return module

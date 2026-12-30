@@ -25,7 +25,7 @@ import re
 import string
 import threading
 
-from .core import get_analyzer
+from .core import analyze
 from .keys import pseudonym_key
 
 try:  # Faker supplies the synthetic values for method="replace".
@@ -182,7 +182,7 @@ def extract_pii(
     score_threshold:
         Drop detections below this confidence.
     """
-    results = get_analyzer().analyze(text=text, language=lang)
+    results = analyze(text, lang)
 
     found = [
         PiiEntity(

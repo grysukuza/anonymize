@@ -23,6 +23,7 @@ class OptionalSettingsTest(unittest.TestCase):
         self.assertEqual(config.session_hours, 8)
         self.assertEqual(config.trusted_proxies, 1)
         self.assertEqual(config.max_text_chars, 100_000)
+        self.assertEqual(config.pattern_seconds, 10)
         self.assertEqual(config.frame_ancestors, "'none'")
 
     def test_valid_values_are_read(self):
@@ -51,6 +52,8 @@ class OptionalSettingsTest(unittest.TestCase):
             ("PRESIDIO_SESSION_HOURS", "\u00b2"),
             ("PRESIDIO_TRUSTED_PROXIES", "\u0663"),
             ("PRESIDIO_MAX_TEXT_CHARS", "9" * 5000),
+            ("PRESIDIO_PATTERN_SECONDS", "0"),
+            ("PRESIDIO_PATTERN_SECONDS", "600"),
         ]:
             with self.subTest(name=name, value=value), self.assertRaisesRegex(RuntimeError, name):
                 load_security_config({**BASE, name: value})

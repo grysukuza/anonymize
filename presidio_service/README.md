@@ -41,7 +41,8 @@ characters; `PRESIDIO_PASSWORD_HASH` must be a Werkzeug scrypt or PBKDF2 hash.
 | `ANONYMIZE_HASH_KEY` | random per process | Secret key behind `hash` tokens and `replace` values. Set it when the same input must give the same output after a restart (for example to join records). Without it nobody outside the process can reproduce the output, but it changes on every restart. |
 | `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts, counted from sign-in. Using the service does not extend it. 1 to 720. |
 | `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. **Set `0` when clients connect to the service directly**: with `1` and no proxy, a client can write those headers itself, which gets it past the per-address login limit (the per-username limit still holds) and marks its own cookie `Secure` over plain HTTP. |
-| `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. An ordinary 100,000-character note takes a few seconds. Thousands of emoji in a row with no space between them can take minutes (issue #24); the worker timeout ends such a request with nothing returned. |
+| `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. An ordinary 100,000-character note takes under ten seconds. Thousands of emoji in a row with no space between them can take minutes (issue #24); under Gunicorn the worker timeout ends such a request with nothing returned. |
+| `PRESIDIO_PATTERN_SECONDS` | `10` | Longest one detection pattern may run on one text. 1 to 60. A request that hits the limit is refused with a 422 and no text. |
 | `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame: `'none'`, or `'self'` and `https://` origins separated by spaces. A host may start with `*.`. The default refuses all framing. |
 
 A malformed value stops the service at startup.
@@ -98,11 +99,19 @@ Known limits:
   Presidio and spaCy, which this engine never overrides: "O2", "L4-L5" and
   "D5" are read as driver's licence numbers, "pain 4/10" and "BP 142/88" as
   dates, and durations such as "3 days" as dates.
-- Detection time grows with the text. Presidio gives each pattern 60 seconds
-  and then carries on without it, and one of its own email patterns can take
-  that long on about 20 KB of dotted text ("a.a.a."). The service refuses
-  text over `PRESIDIO_MAX_TEXT_CHARS`; it does not yet refuse a request whose
-  pattern ran out of time.
+- Detection time grows with the text. When a pattern runs out of time,
+  Presidio carries on without its matches; this package raises
+  `DetectionIncomplete` instead of returning that partial result. Two of
+  Presidio's own patterns (email and web address) need more than ten seconds
+  on about 16 KB of dotted text with no spaces ("a.a.a."), so the service
+  refuses such text.
+- The package learns of a timeout from a warning Presidio logs. A scan
+  refuses to run when the `presidio-analyzer` logger is silenced, filtered
+  or has lost the package's handler. The service also forces one timeout at
+  startup and does not start unless it is noticed, so a Presidio release
+  that changes the warning stops the service instead of quietly switching
+  the refusal off. Library users can run the same check with
+  `confirm_timeouts_are_seen()` before any scan is running.
 
 ## Batches
 
@@ -126,6 +135,7 @@ Every `POST` except `/logout` takes a JSON object with
 | 401 | Not logged in, or wrong username or password |
 | 413 | `text` longer than `PRESIDIO_MAX_TEXT_CHARS` |
 | 415 | Body not sent as JSON |
+| 422 | A detection pattern ran out of time, so the text was not fully scanned; nothing is returned |
 | 429 | Too many failed logins; `Retry-After` gives the wait in seconds |
 
 Responses are sent with `Cache-Control: no-store`.
@@ -141,8 +151,10 @@ moment cannot get past the limit.
   host), so the real ceiling is the limit times the number of workers.
 - Each worker remembers at most 10,000 addresses and 10,000 usernames with
   recent failures. When one of those lists is full, an address or username
-  not yet on it is refused until an entry expires. Nothing is forgotten to
-  make room, so a flood of made-up usernames cannot push a paused one out.
+  not yet on it is refused until an entry expires, the real user included.
+  Nothing is forgotten to make room, so a flood of made-up usernames cannot
+  push a paused one out. Filling a list takes about 33 failed logins a second
+  for as long as it is to stay full.
 - The per-username limit is what holds against an attacker with many
   addresses. Its cost: anyone who knows the username can keep its login
   paused by failing on purpose, about four requests a minute. Sessions already
