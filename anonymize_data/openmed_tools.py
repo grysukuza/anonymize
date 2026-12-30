@@ -18,6 +18,7 @@ Public API
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 import hashlib
@@ -26,7 +27,6 @@ from itertools import islice
 import os
 import secrets
 import threading
-from typing import Iterable, Iterator, Sequence
 
 from .core import get_analyzer
 
@@ -208,7 +208,7 @@ def extract_pii(
 
 def _hash_token(value: str, label: str, key: bytes, length: int = 32) -> str:
     # 32 hex chars = 128 bits; 32 bits collided on real SSNs at batch scale.
-    digest = hmac.new(key, f"{label}:{value}".encode("utf-8"), hashlib.sha256).hexdigest()
+    digest = hmac.new(key, f"{label}:{value}".encode(), hashlib.sha256).hexdigest()
     return f"[{label}_{digest[:length]}]"
 
 
@@ -241,7 +241,7 @@ def _preserve_digit_layout(original: str, generated: str) -> str:
     return "".join(next(digits, "0") if c.isdigit() else c for c in original)
 
 
-def _fake_value(label: str, original: str, faker, seed: str, key: bytes) -> str:
+def _fake_value(label: str, original: str, faker, seed: str, key: bytes) -> str:  # noqa: C901  (one branch per label)
     """Produce deterministic, locale-aware synthetic data for a label.
 
     Seeding per-original-value keeps replacements consistent within and across

@@ -1,11 +1,11 @@
 """
 Flask application for the Presidio anonymization microservice.
 """
+from pathlib import Path
 import re
 import sys
-from pathlib import Path
 
-from flask import Flask, request, jsonify, render_template, session
+from flask import Flask, jsonify, render_template, request, session
 from presidio_anonymizer import OperatorConfig
 from werkzeug.security import check_password_hash
 
@@ -128,7 +128,8 @@ def session_state():
 def anonymize():
     """
     Anonymize PII in the provided text.
-    Request JSON: {"text": "...", "adjust_data": bool, "adjust_numbers": bool, "number_delta": int, "remove_unusual_words": bool}
+    Request JSON: {"text": "...", "adjust_data": bool, "adjust_numbers": bool, "number_delta": int,
+                   "remove_unusual_words": bool}
     Response JSON: {"text": "..."}
     """
     if not _is_logged_in():
@@ -230,4 +231,4 @@ def pii_deidentify():
 
 if __name__ == "__main__":
     # For local development/testing only; use Gunicorn in production
-    app.run(host="0.0.0.0", port=5000)
+    app.run(host="0.0.0.0", port=5000)  # noqa: S104  (Replit's preview needs all interfaces)

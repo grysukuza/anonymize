@@ -5,6 +5,12 @@ __pycache__/
 
 # Test / tooling caches
 .pytest_cache/
+.ruff_cache/
+.coverage
+coverage.json
+
+# Agent worktrees
+.claude/worktrees/
 
 # Local secrets
 .env

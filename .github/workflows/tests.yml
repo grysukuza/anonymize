@@ -1,0 +1,47 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install the service, the spaCy model and the check tools
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python \
+            -r presidio_service/requirements.txt -r requirements-dev.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Lint
+        run: ruff check .
+
+      # Runs every test against the real Presidio engine and spaCy model.
+      - name: Test
+        run: >-
+          python -m pytest tests/ -q
+          --cov=anonymize_data --cov=presidio_service --cov-report=json:coverage.json
+
+      - name: CRAP score gate
+        run: python scripts/crap.py coverage.json anonymize_data presidio_service

@@ -5,15 +5,15 @@ Run with: ``pytest tests/test_app.py``
 """
 
 import os
+from pathlib import Path
 import sys
 import unittest
-from pathlib import Path
 
 try:
     import presidio_analyzer  # noqa: F401
     import pytest
 except ImportError:  # the lightweight auth CI job installs neither
-    raise unittest.SkipTest("requires pytest and presidio")
+    raise unittest.SkipTest("requires pytest and presidio") from None
 
 from werkzeug.security import generate_password_hash
 

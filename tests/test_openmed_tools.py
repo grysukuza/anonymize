@@ -9,7 +9,7 @@ import unittest
 try:
     import presidio_analyzer  # noqa: F401
 except ImportError:  # the lightweight auth CI job doesn't install presidio
-    raise unittest.SkipTest("requires presidio")
+    raise unittest.SkipTest("requires presidio") from None
 
 from anonymize_data import (
     BatchProcessor,
@@ -26,7 +26,7 @@ def test_extract_pii_returns_structured_non_overlapping_entities():
     ents = extract_pii(SAMPLE)
     assert ents and all(isinstance(e, PiiEntity) for e in ents)
     # Sorted by start and disjoint.
-    for a, b in zip(ents, ents[1:]):
+    for a, b in zip(ents, ents[1:], strict=False):
         assert a.start <= b.start
         assert a.end <= b.start
     labels = {e.label for e in ents}
