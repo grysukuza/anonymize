@@ -139,15 +139,17 @@ class ReplacementByLabelTest(unittest.TestCase):
         self.assertEqual(openmed_tools._fake_value("IP_ADDRESS", "2001:db8::1", _Provider(), "s", b"k"), "<ipv6>")
 
     def test_different_values_get_different_replacements_and_equal_values_the_same(self):
-        text = "Ann Lee saw Bo Park. Ann Lee left."
-        spans = [PiiEntity("PERSON", "Ann Lee", 0, 7, 1.0), PiiEntity("PERSON", "Bo Park", 12, 19, 1.0),
-                 PiiEntity("PERSON", "Ann Lee", 21, 28, 1.0)]
+        # " | " cannot occur in a synthetic name, unlike ". " ("Dr. ...").
+        text = "Ann Lee | Bo Park | Ann Lee"
+        spans = [
+            PiiEntity("PERSON", "Ann Lee", 0, 7, 1.0),
+            PiiEntity("PERSON", "Bo Park", 10, 17, 1.0),
+            PiiEntity("PERSON", "Ann Lee", 20, 27, 1.0),
+        ]
         with mock.patch.object(openmed_tools, "extract_pii", return_value=spans):
-            out = deidentify(text, method="replace", hash_key=b"k")
-        first, rest = out.split(" saw ")
-        second, third = rest.split(". ")
+            first, second, third = deidentify(text, method="replace", hash_key=b"k").split(" | ")
         self.assertNotEqual(first, second)
-        self.assertEqual(third, f"{first} left.")
+        self.assertEqual(first, third)
 
     def test_without_faker_the_label_placeholder_is_used(self):
         self.assertEqual(openmed_tools._fake_value("PERSON", "John Smith", None, seed="s", key=b"k"), "[PERSON]")
