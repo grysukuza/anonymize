@@ -213,15 +213,21 @@ def anonymize_medical_text(text: str, *, patient_scope_seed: str = "default") ->
 
     A note with numeric dates in it is scanned twice, so it takes about twice
     as long as ``deidentify``.
+
+    What is found does not depend on the process key. It can still depend on
+    ``patient_scope_seed``, as it always has: the seed sets where the second
+    scan puts the dates, and a name beside a date is occasionally read at
+    one offset and not at another.
     """
     config = _DateShiftConfig(seed=patient_scope_seed)
     preprocessed_text = _remove_rare_disease_terms(text)
 
     # Whether spaCy reads a name can turn on the digits of a date beside it,
-    # so what is found must not depend on how far the dates end up moved. The
-    # note is scanned as written, and again with its dates where the first
-    # version of this pipeline put them before scanning, so nothing that
-    # version caught is missed. Everything either scan finds is removed.
+    # so what is found must not depend on the key that decides how far the
+    # dates end up moved. The note is scanned as written, and again with its
+    # dates where the first version of this pipeline put them before scanning,
+    # so nothing that version caught is missed. Everything either scan finds
+    # is removed.
     found = list(get_analyzer().analyze(text=preprocessed_text, language="en"))
     found += _scan_with_dates_moved(preprocessed_text, _first_version_shift_days(config))
 

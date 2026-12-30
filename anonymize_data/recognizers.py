@@ -157,21 +157,14 @@ _NOT_A_FRACTION = (
 )
 _NOT_A_RATIO = (
     rf"(?<!\b{_RATIO_LABEL}\s{{0,2}}:?\s{{0,2}}{_SLASHED})"
-    # "Strength 4/5 in left EHL, otherwise 5/5": the second reading has no label of its own.
-    rf"(?<!\b(?:otherwise|elsewhere)\s{{1,2}}{_SLASHED})"
     r"(?!\s{0,2}(?:mg|mcg|g|ml|l|units?|iu|meq|mmol|tabs?|tablets?|caps?|capsules?|bottles?|sets?|cc|mm|cm|%|"
     r"systolic|diastolic|holosystolic|pansystolic|ejection|sem|murmur|strength|power|pulses?|reflex|reflexes|"
     r"dtrs?|pitting|edema|throughout|bilaterally)\b)"
 )
 # "2/2" is shorthand for "secondary to" far more often than it is February
 # 2nd, so it counts as a date only after a word that introduces one.
-_DATE_INTRODUCER = r"(?:on|dob|date|dated|since|until|from|by|born|scheduled|appt|due|before|after)"
-# After one of these it is a date unless a cause follows: "Admitted 2/2 for
-# chest pain" has a date in it, "Admitted 2/2 CHF exacerbation" has a reason.
-_EVENT_VERB = r"(?:seen|admitted|discharged)"
-_NO_CAUSE_NEXT = (
-    r"(?![ ]{1,2}(?!(?:for|with|w|and|but|or|to|at|by|in|on|via|after|until|through|thru|then|from|per|"
-    r"am|pm|morning|afternoon|evening|night|overnight|around|approx|approximately)\b)[A-Za-z])"
+_DATE_INTRODUCER = (
+    r"(?:on|dob|date|dated|since|until|from|by|seen|admitted|discharged|born|scheduled|appt|due|before|after)"
 )
 
 _AGE = r"(?:9\d|1[0-4]\d)"
@@ -325,12 +318,6 @@ SAFE_HARBOR_PATTERNS: tuple[tuple[str, str, str, float], ...] = (
         0.4,
     ),
     ("DATE_TIME", "second_of_february", rf"\b{_DATE_INTRODUCER}[\s:]{{1,3}}\K2/2(?![\d/]|\.\d)", 0.4),
-    (
-        "DATE_TIME",
-        "second_of_february_after_event",
-        rf"\b{_EVENT_VERB}[\s:]{{1,3}}\K2/2(?![\d/]|\.\d){_NO_CAUSE_NEXT}",
-        0.4,
-    ),
     (
         "DATE_TIME",
         "month_year",

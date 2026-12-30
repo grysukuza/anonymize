@@ -1,4 +1,4 @@
-"""The one-shot pipeline must find the same identifiers however far its dates are moved.
+"""The one-shot pipeline must find the same identifiers whatever the process key.
 
 It used to move the dates first and scan afterwards. spaCy's reading of a name
 can turn on the digits of a date beside it, so the same note could come back
@@ -112,6 +112,22 @@ class MovedCopyTest(unittest.TestCase):
             ["3/2/2024", "3/2/2024 by Samuel Okafor", "on 12/30/2023", "12/30/2023"],
         )
 
+    def test_a_span_that_stops_where_a_moved_date_starts_does_not_take_the_date(self):
+        text = "Born 1/5/1960. Okafor 3/2/2024 clinic 4/9/2024"
+        copy = "Born 01/14/1960. Okafor 03/11/2024 clinic 04/18/2024"
+
+        def find(scanned):
+            self.assertEqual(scanned, copy)
+            return [
+                ("PERSON", copy.index("Okafor"), copy.index("03/11/2024")),  # ends on the date's first character
+                ("PERSON", copy.index(" clinic"), copy.index("04/18/2024")),  # starts on a date's last boundary
+                ("DATE_TIME", copy.index("04/18/2024"), len(copy)),  # ends with the text
+            ]
+
+        with mock.patch.object(core, "get_analyzer", return_value=_Scanner(find)):
+            spans = core._scan_with_dates_moved(text, 9)
+        self.assertEqual([text[s.start : s.end] for s in spans], ["Okafor ", " clinic ", "4/9/2024"])
+
     def test_a_note_without_numeric_dates_is_scanned_once(self):
         scanner = _Scanner(_flag("Samuel Okafor"))
         with mock.patch.object(core, "get_analyzer", return_value=scanner):
@@ -122,13 +138,27 @@ class MovedCopyTest(unittest.TestCase):
 
 class DatesTest(unittest.TestCase):
     def test_a_date_only_partly_flagged_goes_whole(self):
-        def find(text):
-            match = re.search(r"/\d{4}", text)
-            return [("DATE_TIME", match.start() + 1, match.end())]  # the year alone
+        text = "Seen 03/02/2024 today."
+
+        def find(scanned):
+            # The year alone, and only in the note as written: the scan of the
+            # moved copy widens its own spans, so it must not be what saves this.
+            return [("DATE_TIME", 11, 15)] if scanned == text else []
 
         with mock.patch.object(core, "get_analyzer", return_value=_Scanner(find)):
-            out = anonymize_medical_text("Seen 03/02/2024 today.")
+            out = anonymize_medical_text(text)
         self.assertEqual(out, "Seen [DATE_SHIFTED] today.")
+
+    def test_a_date_beside_a_flagged_word_is_not_swallowed_by_it(self):
+        text = "Seen 03/02/2024 today."
+        with (
+            mock.patch.object(core, "get_analyzer", return_value=_Scanner(_flag("Seen"))),
+            mock.patch.object(core, "pseudonym_key", return_value=b"key-a"),
+        ):
+            out = anonymize_medical_text(text)
+            days = core._shift_days(core._DateShiftConfig(seed="default"))
+        # Nothing touched the date, so it is moved, not labelled.
+        self.assertEqual(out, f"Patient {core._moved('03/02/2024', days)} today.")
 
     def test_a_date_nothing_flags_is_still_moved_and_by_the_keyed_offset(self):
         text = "Seen 03/02/2024 today."
