@@ -210,6 +210,55 @@ class CrapGateTest(unittest.TestCase):
         expected = [("Thing.value", 0.0), ("Thing.value", 1.0), ("_", 0.0), ("_", 1.0), ("show", 0.0)]
         self.assertEqual(sorted(rows), expected)
 
+    def test_a_body_on_the_def_line_counts_as_untested(self):
+        # The line runs when the module is imported, so line coverage would
+        # credit a function that was never called.
+        self._measure(
+            """
+            def one_liner(a=0, b=0, c=0, d=0, e=0): return 1 if (a and b or c) else (2 if (d or e) else (3 if a else 4))
+
+
+            def same_body_below(a=0, b=0, c=0, d=0, e=0):
+                return 1 if (a and b or c) else (2 if (d or e) else (3 if a else 4))
+            """
+        )
+        scores = self._scores()
+        self.assertEqual(scores["one_liner"], scores["same_body_below"])
+        self.assertEqual(scores["one_liner"][2], 0.0)
+        self.assertEqual(self._run("coverage.json", "pkg"), crap.EXIT_OVER_LIMIT)
+
+    def test_methods_of_a_class_defined_inside_a_function_are_scored(self):
+        self._measure(
+            """
+            def factory():
+                class Local:
+                    def method(self, x):
+                        if x and x > 1 or x == -1:
+                            return 1
+                        return 0
+
+                return Local
+
+
+            class Service:
+                def build(self):
+                    class Handler:
+                        def handle(self):
+                            return 1
+
+                    return Handler
+
+
+            factory()().method(2)
+            Service().build()
+            """
+        )
+        scores = self._scores()
+        # method(2) runs two of its three statements; handle() is never called.
+        self.assertAlmostEqual(scores["factory.Local.method"][2], 2 / 3)
+        self.assertEqual(scores["Service.build.Handler.handle"][2], 0.0)
+        self.assertEqual(self._run("coverage.json", "pkg", "--max", "1000"), 0)
+
     def test_a_source_file_with_a_byte_order_mark_is_scored(self):
         self._measure("def called(x):\n    return x + 1\n\n\ncalled(1)\n", encoding="utf-8-sig")
         self.assertEqual(self._scores()["called"][2], 1.0)
