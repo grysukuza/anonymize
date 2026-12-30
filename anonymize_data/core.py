@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
+import hmac
 import random
 import re
+import threading
 
-from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
+from presidio_analyzer import AnalyzerEngine, RecognizerResult
+from presidio_analyzer.context_aware_enhancers import LemmaContextAwareEnhancer
 from presidio_anonymizer import AnonymizerEngine, OperatorConfig
+
+from .keys import pseudonym_key
+from .recognizers import build_safe_harbor_recognizers
 
 # Heuristic pattern list for very rare/traceable conditions; remove from output.
 RARE_DISEASE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -29,33 +36,6 @@ class _DateShiftConfig:
     max_days: int = 30
 
 
-class HospitalRecognizer(PatternRecognizer):
-    def __init__(self) -> None:
-        patterns = [
-            Pattern(
-                name="hospital_pattern",
-                regex=(
-                    r"\b(?:General Hospital|St\. Mary's Hospital|City Clinic"
-                    r"|Northwestern Memorial Hospital|University of Chicago)\b"
-                ),
-                score=0.85,
-            )
-        ]
-        super().__init__(supported_entity="HOSPITAL", patterns=patterns)
-
-
-class MedicalRecordRecognizer(PatternRecognizer):
-    def __init__(self) -> None:
-        patterns = [
-            Pattern(
-                name="mrn_pattern",
-                regex=r"\b(?:MRN|Medical Record Number)[:#\s-]*[A-Z0-9]{6,12}\b",
-                score=0.9,
-            )
-        ]
-        super().__init__(supported_entity="MEDICAL_RECORD_NUMBER", patterns=patterns)
-
-
 def _remove_rare_disease_terms(text: str) -> str:
     cleaned = text
     for pattern in RARE_DISEASE_PATTERNS:
@@ -63,30 +43,79 @@ def _remove_rare_disease_terms(text: str) -> str:
     return cleaned
 
 
+_NUMERIC_DATE = re.compile(r"\b(?:\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})\b")
+
+
+def _moved(raw: str, days: int) -> str:
+    """One numeric date moved by ``days``; returned as it was when it is not a real date."""
+    for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d"):
+        try:
+            return (datetime.strptime(raw, fmt) + timedelta(days=days)).strftime(fmt)
+        except (ValueError, OverflowError):  # not this format, or too near year 9999 to shift
+            continue
+    return raw
+
+
+def _shift_days(config: _DateShiftConfig) -> int:
+    # Keyed, so the offset can't be recomputed from the public seed, and never
+    # zero, which would leave every date as it was.
+    offsets = [d for d in range(config.min_days, config.max_days + 1) if d != 0]
+    digest = hmac.new(pseudonym_key(), config.seed.encode("utf-8"), hashlib.sha256).hexdigest()
+    return offsets[int(digest, 16) % len(offsets)]
+
+
 def _shift_dates(text: str, config: _DateShiftConfig) -> str:
     """Apply deterministic date shifting to reduce linkage risk while keeping chronology."""
+    days = _shift_days(config)
+    return _NUMERIC_DATE.sub(lambda match: _moved(match.group(), days), text)
 
-    rng = random.Random(int(hashlib.sha256(config.seed.encode("utf-8")).hexdigest(), 16))  # noqa: S311  (derives a date offset, not a secret)
-    shift_days = rng.randint(config.min_days, config.max_days)
 
-    def _replace(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d"):
-            try:
-                parsed = datetime.strptime(raw, fmt)
-                shifted = parsed + timedelta(days=shift_days)
-                return shifted.strftime(fmt)
-            except ValueError:
-                continue
-        return raw
+def _first_version_shift_days(config: _DateShiftConfig) -> int:
+    """The offset the first version of this pipeline applied before it scanned a note."""
+    seeded = random.Random(int(hashlib.sha256(config.seed.encode("utf-8")).hexdigest(), 16))  # noqa: S311  (not a secret)
+    return seeded.randint(config.min_days, config.max_days)
 
-    return re.sub(r"\b(?:\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})\b", _replace, text)
+
+def _scan_with_dates_moved(text: str, days: int) -> list[RecognizerResult]:
+    """Scan a copy of ``text`` whose numeric dates are moved; spans come back in ``text``'s positions.
+
+    A span that starts or ends inside a moved date is widened to the whole date.
+    """
+    pieces: list[str] = []
+    dates: list[tuple[int, int, int, int]] = []  # start and end in the copy, start and end in ``text``
+    cursor = length = 0
+    for match in _NUMERIC_DATE.finditer(text):
+        before, moved = text[cursor : match.start()], _moved(match.group(), days)
+        dates.append((length + len(before), length + len(before) + len(moved), match.start(), match.end()))
+        pieces += [before, moved]
+        length += len(before) + len(moved)
+        cursor = match.end()
+    copy = "".join([*pieces, text[cursor:]])
+    if copy == text:
+        return []
+    copy_starts = [date[0] for date in dates]
+
+    def back(position: int, *, is_end: bool = False) -> int:
+        # The date at or before the character this boundary belongs to.
+        index = bisect_right(copy_starts, position - is_end) - 1
+        if index < 0:
+            return position
+        _, copy_end, start, end = dates[index]
+        if position - is_end < copy_end:
+            return end if is_end else start
+        return position - (copy_end - end)
+
+    return [
+        RecognizerResult(found.entity_type, back(found.start), back(found.end, is_end=True), found.score)
+        for found in get_analyzer().analyze(text=copy, language="en")
+    ]
 
 
 def _build_operators() -> dict[str, OperatorConfig]:
     return {
         "DEFAULT": OperatorConfig("replace", {"new_value": "<REDACTED>"}),
-        "PHONE_NUMBER": OperatorConfig("mask", {"masking_char": "*", "chars_to_mask": 4, "from_end": True}),
+        # The whole number: masking the last four digits left the area code and exchange.
+        "PHONE_NUMBER": OperatorConfig("replace", {"new_value": "[PHONE_REDACTED]"}),
         "EMAIL_ADDRESS": OperatorConfig("redact", {}),
         "PERSON": OperatorConfig("replace", {"new_value": "Patient"}),
         "DATE_TIME": OperatorConfig("replace", {"new_value": "[DATE_SHIFTED]"}),
@@ -106,13 +135,46 @@ def _build_operators() -> dict[str, OperatorConfig]:
 
 
 def _register_custom_recognizers(analyzer: AnalyzerEngine) -> None:
-    for recognizer in (HospitalRecognizer(), MedicalRecordRecognizer()):
+    for recognizer in build_safe_harbor_recognizers():
         analyzer.registry.add_recognizer(recognizer)
 
 
+class _BisectingContextEnhancer(LemmaContextAwareEnhancer):
+    """Presidio's context enhancer with a binary search for the matched token.
+
+    The stock lookup walks every token of the document for every detection, so
+    a 77,000-character note with 2,500 detections spent half its time there.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._local = threading.local()
+
+    def enhance_using_context(self, *args, **kwargs):
+        try:
+            return super().enhance_using_context(*args, **kwargs)
+        finally:
+            # Don't keep the last document alive between requests.
+            self._local.__dict__.clear()
+
+    def _find_index_of_match_token(self, word, start, tokens, tokens_indices) -> int:
+        local = self._local
+        if getattr(local, "tokens", None) is not tokens:
+            local.tokens = tokens
+            local.token_ends = [index + len(token) for index, token in zip(tokens_indices, tokens, strict=True)]
+        # The first token that ends after ``start`` is the one covering it.
+        position = bisect_right(local.token_ends, start)
+        if position == len(local.token_ends):
+            raise ValueError(f"Did not find word '{word}' in the list of tokens although it is expected to be found")
+        return position
+
+
 def build_analyzer() -> AnalyzerEngine:
-    """Build an AnalyzerEngine with the project's custom medical recognizers registered."""
-    analyzer = AnalyzerEngine()
+    """Build an AnalyzerEngine with the project's recognizers registered."""
+    # spaCy's parser stays on. Presidio never reads the parse, but the entity
+    # recognizer respects the sentence boundaries it sets: without it, 41 of
+    # 7,743 test notes got different detections and one lost a name.
+    analyzer = AnalyzerEngine(context_aware_enhancer=_BisectingContextEnhancer())
     _register_custom_recognizers(analyzer)
     return analyzer
 
@@ -144,20 +206,44 @@ def anonymize_medical_text(text: str, *, patient_scope_seed: str = "default") ->
     Apply layered anonymization strategies aligned with HIPAA safe-harbor goals.
 
     Techniques used:
-    1. Presidio NER + pattern recognizers for direct identifiers.
-    2. Deterministic date shifting (small data distortion preserving sequence utility).
-    3. Rare disease redaction for quasi-identifier suppression.
+    1. Rare disease redaction for quasi-identifier suppression.
+    2. Presidio NER + pattern recognizers for direct identifiers.
+    3. Deterministic date shifting for any numeric date nothing flagged (small
+       data distortion preserving sequence utility).
+
+    A note with numeric dates in it is scanned twice, so it takes about twice
+    as long as ``deidentify``.
+
+    What is found does not depend on the process key. It can still depend on
+    ``patient_scope_seed``, as it always has: the seed sets where the second
+    scan puts the dates, and a name beside a date is occasionally read at
+    one offset and not at another.
     """
-    analyzer = get_analyzer()
-    anonymizer = get_anonymizer()
-
+    config = _DateShiftConfig(seed=patient_scope_seed)
     preprocessed_text = _remove_rare_disease_terms(text)
-    preprocessed_text = _shift_dates(preprocessed_text, _DateShiftConfig(seed=patient_scope_seed))
 
-    analyzer_results = analyzer.analyze(text=preprocessed_text, language="en")
-    result = anonymizer.anonymize(
+    # Whether spaCy reads a name can turn on the digits of a date beside it,
+    # so what is found must not depend on the key that decides how far the
+    # dates end up moved. The note is scanned as written, and again with its
+    # dates where the first version of this pipeline put them before scanning,
+    # so nothing that version caught is missed. Everything either scan finds
+    # is removed.
+    found = list(get_analyzer().analyze(text=preprocessed_text, language="en"))
+    found += _scan_with_dates_moved(preprocessed_text, _first_version_shift_days(config))
+
+    # A date that a span only partly covers goes whole: its other digits would
+    # otherwise stay as written.
+    covered = bytearray(len(preprocessed_text))
+    for span in found:
+        covered[span.start : span.end] = b"\x01" * len(covered[span.start : span.end])
+    for match in _NUMERIC_DATE.finditer(preprocessed_text):
+        if any(covered[match.start() : match.end()]):
+            found.append(RecognizerResult("DATE_TIME", match.start(), match.end(), 1.0))
+
+    result = get_anonymizer().anonymize(
         text=preprocessed_text,
-        analyzer_results=analyzer_results,
+        analyzer_results=found,
         operators=_build_operators(),
     )
-    return result.text
+    # Dates nothing flagged are still moved, by an offset only the key gives.
+    return _shift_dates(result.text, config)

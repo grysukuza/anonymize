@@ -106,6 +106,7 @@ class SecurityConfigTests(unittest.TestCase):
     @staticmethod
     def load_app(env):
         analyzer_module = types.ModuleType("presidio_analyzer")
+        enhancers_module = types.ModuleType("presidio_analyzer.context_aware_enhancers")
         anonymizer_module = types.ModuleType("presidio_anonymizer")
 
         class _Registry:
@@ -115,6 +116,10 @@ class SecurityConfigTests(unittest.TestCase):
         class AnalyzerEngine:
             def __init__(self, *args, **kwargs):
                 self.registry = _Registry()
+                self.nlp_engine = types.SimpleNamespace(nlp={})
+
+        class LemmaContextAwareEnhancer:
+            pass
 
         class AnonymizerEngine:
             pass
@@ -134,6 +139,8 @@ class SecurityConfigTests(unittest.TestCase):
         analyzer_module.AnalyzerEngine = AnalyzerEngine
         analyzer_module.Pattern = Pattern
         analyzer_module.PatternRecognizer = PatternRecognizer
+        analyzer_module.RecognizerResult = type("RecognizerResult", (), {})
+        enhancers_module.LemmaContextAwareEnhancer = LemmaContextAwareEnhancer
         anonymizer_module.AnonymizerEngine = AnonymizerEngine
         anonymizer_module.OperatorConfig = OperatorConfig
 
@@ -147,6 +154,7 @@ class SecurityConfigTests(unittest.TestCase):
                 sys.modules,
                 {
                     "presidio_analyzer": analyzer_module,
+                    "presidio_analyzer.context_aware_enhancers": enhancers_module,
                     "presidio_anonymizer": anonymizer_module,
                 },
             ),

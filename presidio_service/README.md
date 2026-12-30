@@ -49,9 +49,53 @@ gunicorn --preload -w 2 -b 0.0.0.0:5000 app:app
 `--preload` loads the app (and its spaCy model) once before forking, so the
 workers share one copy of the model instead of each loading their own.
 
-Set `ANONYMIZE_HASH_KEY` to a secret value so `hash`-method tokens stay the same
-across restarts (needed to join records on them); without it a random key is
-used per process, so tokens can't be reproduced by anyone outside it.
+Set `ANONYMIZE_HASH_KEY` to a secret value so `hash` tokens and `replace`
+values stay the same across restarts (needed to join records on them). Without
+it a random key is used per process: nobody outside the process can reproduce
+the output, but it changes on every restart.
+
+## Detection quality
+
+`tests/corpus.py` holds synthetic notes: identifiers that must be redacted,
+grouped by HIPAA Safe Harbor category; clinical facts worth keeping; phrases
+that must come back unchanged; and one example per pattern.
+`tests/test_detection_quality.py` runs the real engine over all of them. It
+fails when:
+
+- any part of a corpus identifier gets through, under any method;
+- the engine detects less than stock Presidio does on any corpus text;
+- a clinical fact that used to survive is redacted;
+- a pattern is deleted, or stops finding the value in its own example;
+- a pattern takes more than a second on 30,000 characters of repetitive text.
+
+When the service misses an identifier or redacts something it should keep,
+add the case to `tests/corpus.py` first, watch the test fail, then fix the
+recognizer in `anonymize_data/recognizers.py`.
+
+Known limits:
+
+- The corpus is a floor, not a guarantee. Names and places depend on a
+  statistical model and can be missed in unusual phrasing, so review output
+  before releasing it. `KNOWN_LEAKS` in the corpus lists misses nobody has
+  fixed: a foreign city ("Kraków"), a number plate with no label in a table,
+  and names in dictated text.
+- Text typed without capitals loses most names: in "pt noah fuller reports
+  pain" only "noah" is caught.
+- Every detection is redacted, so clinical detail is lost too. About 7 in 10
+  clinical facts in the corpus survive. Most of the losses come from stock
+  Presidio and spaCy, which this engine never overrides: "O2", "L4-L5" and
+  "D5" are read as driver's licence numbers, "pain 4/10" and "BP 142/88" as
+  dates, and durations such as "3 days" as dates.
+- Detection time grows with the text. Presidio gives each pattern 60 seconds
+  and then carries on without it, and one of its own email patterns can take
+  that long on about 20 KB of dotted text ("a.a.a."). Keep requests small
+  until the service refuses such input.
+
+## Batches
+
+`BatchProcessor` refuses input that looks like one note split into
+characters, because each character would come back unredacted. A column of
+real one-character values ("M", "F") needs `allow_single_characters=True`.
 
 ## Web UI
 

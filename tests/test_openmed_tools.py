@@ -172,3 +172,27 @@ def test_iter_texts_streams_results():
     stream = processor.iter_texts(t for t in [SAMPLE, "No PII here at all."])
     assert "[PERSON]" in next(stream)
     assert next(stream) == "No PII here at all."
+
+
+def test_cli_demo_runs_and_prints_no_sample_identifier(capsys):
+    from anonymize_data.__main__ import DEFAULT_TEXT, main
+
+    main()
+    printed = capsys.readouterr().out
+    redacted = printed.split("=== anonymize_medical_text", 1)[1].split("=== extract_pii", 1)[0]
+    assert "John Smith" not in redacted and "126-48-6789" not in redacted
+    assert DEFAULT_TEXT in printed
+
+
+
+def test_one_shot_date_offset_is_never_zero():
+    from anonymize_data.core import _DateShiftConfig, _shift_dates
+
+    # With zero allowed, one seed in 61 would leave every date as it was.
+    for n in range(600):
+        assert _shift_dates("01/15/2020", _DateShiftConfig(seed=f"seed-{n}")) != "01/15/2020"
+
+
+def test_one_shot_pipeline_survives_a_date_too_late_to_shift():
+    out = anonymize_medical_text("DOB 12/31/9999, seen 01/02/2020.")
+    assert "01/02/2020" not in out

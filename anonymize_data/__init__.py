@@ -1,21 +1,20 @@
 """
-anonymize_data package for medical text anonymization.
+anonymize_data: de-identification of medical text.
 
-Two complementary APIs are available:
-
-- ``anonymize_medical_text`` (from ``core``): a one-shot, HIPAA-oriented
-  pipeline (NER + date shifting + rare-disease suppression).
-- An OpenMed-inspired toolkit (from ``openmed_tools``): structured
-  ``extract_pii``, a method-based ``deidentify`` (mask/replace/hash/shift_dates),
-  and a ``BatchProcessor`` for high-throughput processing.
+- ``anonymize_medical_text`` (``core``): one-shot pipeline with fixed
+  replacements, date shifting and rare-disease suppression.
+- ``extract_pii`` / ``deidentify`` / ``BatchProcessor`` (``openmed_tools``):
+  structured detection and four de-identification methods.
 """
 
 from .core import anonymize_medical_text, build_analyzer
 from .openmed_tools import (
+    DEIDENTIFY_METHODS,
     BatchProcessor,
     PiiEntity,
     deidentify,
     extract_pii,
+    replace_spans,
 )
 
 __all__ = [
@@ -23,8 +22,10 @@ __all__ = [
     "build_analyzer",
     "extract_pii",
     "deidentify",
+    "replace_spans",
     "BatchProcessor",
     "PiiEntity",
+    "DEIDENTIFY_METHODS",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
