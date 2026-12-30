@@ -19,7 +19,13 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY anonymize_data/ ./anonymize_data/
 COPY presidio_service/app.py .
 COPY presidio_service/security_config.py .
+COPY presidio_service/throttle.py .
 COPY presidio_service/templates/ ./templates/
+
+# Run as an unprivileged user.
+RUN useradd --create-home --uid 10001 app
+# By number, so an orchestrator can check that the image does not run as root.
+USER 10001
 
 # Expose port
 EXPOSE 5000

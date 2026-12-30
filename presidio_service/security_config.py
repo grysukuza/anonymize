@@ -13,6 +13,11 @@ class SecurityConfig:
     session_secret: str
     username: str
     password_hash: str
+    # Optional deployment settings; see README "Optional settings".
+    session_hours: int = 8
+    trusted_proxies: int = 1
+    max_text_chars: int = 100_000
+    frame_ancestors: str = "'none'"
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -20,6 +25,34 @@ def _required(env: Mapping[str, str], name: str) -> str:
     if not value:
         raise RuntimeError(f"{name} must be set before the service starts.")
     return value
+
+
+def _optional_int(env: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    # ASCII digits only: str.isdigit() also accepts "²" and "٣".
+    if not re.fullmatch(r"[0-9]{1,9}", raw) or not low <= int(raw) <= high:
+        raise RuntimeError(f"{name} must be a whole number from {low} to {high}.")
+    return int(raw)
+
+
+def _frame_ancestors(env: Mapping[str, str]) -> str:
+    tokens = env.get("PRESIDIO_FRAME_ANCESTORS", "").split()
+    if not tokens or tokens == ["'none'"]:
+        return "'none'"
+    # The value goes into a response header, so accept only CSP source tokens:
+    # 'self', or an https origin whose host is localhost or a dotted name that
+    # may start with one "*." label.
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    origin = rf"https://(?:localhost|(?:\*\.)?{label}(?:\.{label})+)(?::[0-9]{{1,5}})?"
+    if not all(re.fullmatch(rf"'self'|{origin}", token) for token in tokens):
+        raise RuntimeError(
+            "PRESIDIO_FRAME_ANCESTORS must be 'none', or a space-separated list of 'self' and https:// origins."
+        )
+    # Joined with plain spaces: a newline or other separator between tokens
+    # must not reach the header.
+    return " ".join(tokens)
 
 
 def _validate_password_hash(password_hash: str) -> None:
@@ -76,4 +109,8 @@ def load_security_config(env: Mapping[str, str] | None = None) -> SecurityConfig
         session_secret=session_secret,
         username=username,
         password_hash=password_hash,
+        session_hours=_optional_int(source, "PRESIDIO_SESSION_HOURS", 8, 1, 24 * 30),
+        trusted_proxies=_optional_int(source, "PRESIDIO_TRUSTED_PROXIES", 1, 0, 5),
+        max_text_chars=_optional_int(source, "PRESIDIO_MAX_TEXT_CHARS", 100_000, 1_000, 1_000_000),
+        frame_ancestors=_frame_ancestors(source),
     )
