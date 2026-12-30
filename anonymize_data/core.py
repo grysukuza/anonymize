@@ -66,7 +66,7 @@ def _remove_rare_disease_terms(text: str) -> str:
 def _shift_dates(text: str, config: _DateShiftConfig) -> str:
     """Apply deterministic date shifting to reduce linkage risk while keeping chronology."""
 
-    rng = random.Random(int(hashlib.sha256(config.seed.encode("utf-8")).hexdigest(), 16))  # noqa: S311
+    rng = random.Random(int(hashlib.sha256(config.seed.encode("utf-8")).hexdigest(), 16))  # noqa: S311  (derives a date offset, not a secret)
     shift_days = rng.randint(config.min_days, config.max_days)
 
     def _replace(match: re.Match[str]) -> str:

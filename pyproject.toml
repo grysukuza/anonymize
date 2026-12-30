@@ -16,6 +16,7 @@ dependencies = [
 ]
 
 [tool.ruff]
+required-version = ">=0.17"
 line-length = 120
 target-version = "py311"
 
@@ -24,11 +25,11 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "S", "C90"]
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["anonymize_data", "security_config", "throttle", "corpus", "app"]
+known-first-party = ["anonymize_data", "security_config", "app"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 # Tests assert, and their fixtures hold made-up credentials.
-"tests/*" = ["S101", "S105", "S106", "E402"]
+"tests/*" = ["S101", "S105"]

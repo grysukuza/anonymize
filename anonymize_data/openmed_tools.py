@@ -241,7 +241,7 @@ def _preserve_digit_layout(original: str, generated: str) -> str:
     return "".join(next(digits, "0") if c.isdigit() else c for c in original)
 
 
-def _fake_value(label: str, original: str, faker, seed: str, key: bytes) -> str:  # noqa: C901
+def _fake_value(label: str, original: str, faker, seed: str, key: bytes) -> str:  # noqa: C901  (one branch per label)
     """Produce deterministic, locale-aware synthetic data for a label.
 
     Seeding per-original-value keeps replacements consistent within and across
