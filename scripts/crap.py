@@ -7,10 +7,12 @@ to break something unnoticed.
 Complexity comes from radon. Coverage comes from coverage.py's per-function
 figures, which count the statements inside a function and not its ``def``
 line (that line runs at import, so counting it would credit a function that
-was never called). Nested functions and methods are scored on their own.
+was never called). Lines excluded with "pragma: no cover" count as missed.
+Nested functions and methods are scored on their own.
 
-The gate fails closed: a source file with no coverage data, a function one
-tool sees and the other does not, or no functions at all is an error.
+The gate fails closed with exit code 2: a source file with no coverage data
+or that does not parse, a function one tool sees and the other does not, or
+no functions at all is an error, never a pass.
 
 Usage (from the directory the tests ran in):
     pytest tests/ --cov=anonymize_data --cov=presidio_service --cov-report=json:coverage.json
@@ -20,10 +22,12 @@ Usage (from the directory the tests ran in):
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from collections.abc import Iterator
 import json
 from pathlib import Path
 import sys
+import tokenize
 
 from radon.visitors import ComplexityVisitor
 
@@ -35,15 +39,15 @@ class CannotScore(Exception):
     """The inputs do not let every function be scored."""
 
 
-def _functions(block, prefix: str = "") -> Iterator[tuple[str, int]]:
-    """Yield (qualified name, complexity) for a radon function and its closures."""
+def _functions(block, prefix: str = "") -> Iterator[tuple[str, int, int]]:
+    """Yield (qualified name, line, complexity) for a radon function and its closures."""
     name = prefix + block.name
-    yield name, block.complexity
+    yield name, block.lineno, block.complexity
     for closure in block.closures:
         yield from _functions(closure, name + ".")
 
 
-def _classes(block, prefix: str = "") -> Iterator[tuple[str, int]]:
+def _classes(block, prefix: str = "") -> Iterator[tuple[str, int, int]]:
     name = prefix + block.name
     for method in block.methods:
         yield from _functions(method, name + ".")
@@ -51,14 +55,14 @@ def _classes(block, prefix: str = "") -> Iterator[tuple[str, int]]:
         yield from _classes(inner, name + ".")
 
 
-def complexities(source: str) -> dict[str, int]:
-    """Map every function, method and closure in ``source`` to its complexity."""
+def complexities(source: str) -> list[tuple[str, int, int]]:
+    """Return (qualified name, line, complexity) for every function, method and closure."""
     visitor = ComplexityVisitor.from_code(source)
-    found: dict[str, int] = {}
+    found: list[tuple[str, int, int]] = []
     for function in visitor.functions:
-        found.update(_functions(function))
+        found.extend(_functions(function))
     for cls in visitor.classes:
-        found.update(_classes(cls))
+        found.extend(_classes(cls))
     return found
 
 
@@ -75,36 +79,76 @@ def _source_files(paths: list[str]) -> list[Path]:
     return files
 
 
+def _read_source(path: Path) -> str:
+    # tokenize.open honours a byte-order mark and a PEP 263 coding line.
+    with tokenize.open(path) as handle:
+        return handle.read()
+
+
 def _coverage_of(function: dict) -> float:
     summary = function["summary"]
-    if summary["num_statements"]:
-        return summary["covered_lines"] / summary["num_statements"]
-    # Every statement excluded with "pragma: no cover" is untested code, not
-    # covered code. A body with no statements at all has nothing to cover.
-    return 0.0 if function["excluded_lines"] else 1.0
+    # Lines excluded with "pragma: no cover" are untested code, so they count
+    # as missed. Leaving them out scored a mostly-excluded function as 100%.
+    statements = summary["num_statements"] + len(function["excluded_lines"])
+    return summary["covered_lines"] / statements if statements else 1.0
+
+
+def _first_line(function: dict) -> int:
+    lines = [*function["executed_lines"], *function["missing_lines"], *function["excluded_lines"]]
+    return function.get("start_line") or min(lines, default=0)
+
+
+def _pair_up(path: Path, found: list[tuple[str, int, int]], measured: dict) -> Iterator[tuple[str, int, int, dict]]:
+    """Match radon's functions to coverage.py's, by name and then by order.
+
+    Two functions may share a name (a property and its setter, an overload, a
+    redefinition). coverage.py reports the later ones as ``name@line``, so
+    same-named functions are paired in line order.
+    """
+    by_name: dict[str, list[dict]] = defaultdict(list)
+    for key, function in measured.items():
+        if key:  # the empty key holds module-level code
+            by_name[key.partition("@")[0]].append(function)
+    radon_by_name: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for name, line, complexity in found:
+        radon_by_name[name].append((line, complexity))
+
+    names = set(by_name) | set(radon_by_name)
+    unmatched = sorted(name for name in names if len(by_name[name]) != len(radon_by_name[name]))
+    if unmatched:
+        raise CannotScore(f"{path}: radon and coverage.py disagree about these functions: {unmatched}")
+    for name, radon_functions in radon_by_name.items():
+        in_line_order = sorted(by_name[name], key=_first_line)
+        for (line, complexity), function in zip(sorted(radon_functions), in_line_order, strict=True):
+            yield name, line, complexity, function
 
 
 def function_scores(paths: list[str], coverage: dict) -> list[tuple[float, int, float, str]]:
     """Return (crap, complexity, coverage, name) for every function, worst first."""
-    measured = {Path(name).resolve(): data for name, data in coverage.get("files", {}).items()}
+    files = coverage.get("files") if isinstance(coverage, dict) else None
+    if not isinstance(files, dict):
+        raise CannotScore("the coverage file is not a coverage.py JSON report")
+    measured = {Path(name).resolve(): data for name, data in files.items()}
     scores = []
     for path in _source_files(paths):
-        complexity = complexities(path.read_text(encoding="utf-8"))
-        if not complexity:
+        try:
+            found = complexities(_read_source(path))
+        except SyntaxError as error:
+            raise CannotScore(f"{path}: {error}") from error
+        if not found:
             continue
         file_data = measured.get(path.resolve())
-        if file_data is None or "functions" not in file_data:
+        if not isinstance(file_data, dict) or not isinstance(file_data.get("functions"), dict):
             raise CannotScore(
                 f"{path}: no per-function coverage data. Run from the directory the tests ran in, "
-                "with coverage.py 7.6 or newer."
+                "with a coverage.py that reports functions in its JSON."
             )
-        covered = {name: data for name, data in file_data["functions"].items() if name}
-        if set(covered) != set(complexity):
-            unmatched = sorted(set(covered) ^ set(complexity))
-            raise CannotScore(f"{path}: radon and coverage.py disagree about these functions: {unmatched}")
-        for name, cc in complexity.items():
-            share = _coverage_of(covered[name])
-            scores.append((cc**2 * (1 - share) ** 3 + cc, cc, share, f"{path}:{covered[name]['start_line']} {name}"))
+        for name, line, cc, function in _pair_up(path, found, file_data["functions"]):
+            try:
+                share = _coverage_of(function)
+            except (KeyError, TypeError) as error:
+                raise CannotScore(f"{path}: unexpected coverage data for {name}: {error!r}") from error
+            scores.append((cc**2 * (1 - share) ** 3 + cc, cc, share, f"{path}:{line} {name}"))
     if not scores:
         raise CannotScore("no functions found in " + ", ".join(paths))
     return sorted(scores, reverse=True)

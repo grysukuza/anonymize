@@ -127,17 +127,100 @@ class CrapGateTest(unittest.TestCase):
         absolute = crap.function_scores([str(self.root / "pkg")], data)
         self.assertEqual([row[:3] for row in absolute], [row[:3] for row in by_dir])
 
-    def test_code_excluded_from_coverage_counts_as_untested(self):
-        (self.root / "pkg" / "mod.py").write_text(
-            "def hidden(a, b):  # pragma: no cover\n    if a and b:\n        return 1\n    return 2\n", encoding="utf-8"
-        )
+    def _measure(self, source, encoding="utf-8"):
+        (self.root / "pkg" / "mod.py").write_text(textwrap.dedent(source), encoding=encoding)
         environment = {**os.environ, "COVERAGE_FILE": str(self.root / ".coverage")}
         for command in (["run", "--include=pkg/*", "pkg/mod.py"], ["json", "-o", "coverage.json"]):
             subprocess.run(  # noqa: S603
                 [sys.executable, "-m", "coverage", *command],
                 cwd=self.root, env=environment, check=True, capture_output=True,
             )
-        self.assertEqual(self._scores()["hidden"][2], 0.0)
+
+    def test_code_excluded_from_coverage_counts_as_untested(self):
+        self._measure(
+            """
+            def hidden(a, b):  # pragma: no cover
+                if a and b:
+                    return 1
+                return 2
+
+
+            def mostly_hidden(a, b, c):
+                if a:  # pragma: no cover
+                    if b and c:
+                        return 1
+                    if b or c:
+                        return 2
+                    return 3
+                return 4
+
+
+            mostly_hidden(0, 0, 0)
+            """
+        )
+        scores = self._scores()
+        self.assertEqual(scores["hidden"][2], 0.0)
+        self.assertLess(scores["mostly_hidden"][2], 0.5)
+
+    def test_functions_that_share_a_name_are_each_scored(self):
+        self._measure(
+            """
+            import functools
+
+
+            class Thing:
+                @property
+                def value(self):
+                    return self._value
+
+                @value.setter
+                def value(self, new):
+                    if new and new > 0 or new == -1:
+                        self._value = new
+                    elif new is None or new == 0:
+                        self._value = 0
+
+
+            @functools.singledispatch
+            def show(item):
+                return str(item)
+
+
+            @show.register
+            def _(item: int):
+                return item + 1
+
+
+            @show.register
+            def _(item: list):
+                if item and item[0] or len(item) > 3:
+                    return 1
+                return 0
+
+
+            thing = Thing()
+            thing._value = 1
+            thing.value
+            show(1)
+            """
+        )
+        data = json.loads(Path("coverage.json").read_text(encoding="utf-8"))
+        rows = [(name.split(" ", 1)[1], share) for _, _, share, name in crap.function_scores(["pkg"], data)]
+        # show(1) dispatches to the int version, so the generic one never runs.
+        expected = [("Thing.value", 0.0), ("Thing.value", 1.0), ("_", 0.0), ("_", 1.0), ("show", 0.0)]
+        self.assertEqual(sorted(rows), expected)
+
+    def test_a_source_file_with_a_byte_order_mark_is_scored(self):
+        self._measure("def called(x):\n    return x + 1\n\n\ncalled(1)\n", encoding="utf-8-sig")
+        self.assertEqual(self._scores()["called"][2], 1.0)
+
+    def test_unusable_inputs_are_errors_with_no_traceback(self):
+        Path("list.json").write_text("[]", encoding="utf-8")
+        self.assertEqual(self._run("list.json", "pkg", "--max", "1000"), crap.EXIT_CANNOT_SCORE)
+        Path("text.json").write_text("not json", encoding="utf-8")
+        self.assertEqual(self._run("text.json", "pkg", "--max", "1000"), crap.EXIT_CANNOT_SCORE)
+        (self.root / "pkg" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+        self.assertEqual(self._run("coverage.json", "pkg", "--max", "1000"), crap.EXIT_CANNOT_SCORE)
 
 
 if __name__ == "__main__":

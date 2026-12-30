@@ -73,7 +73,7 @@ class ReplacementByLabelTest(unittest.TestCase):
         ("IP_ADDRESS", "2001:db8::1", r"[0-9a-f:]+:[0-9a-f:]+"),
         ("MEDICAL_RECORD_NUMBER", "MRN789012", r"MRN\d{6}"),
         ("HOSPITAL", "Lakeshore Mercy Hospital", r".+ Medical Center"),
-        ("SOMETHING_ELSE", "zzqx-unlisted", r"[a-z]+"),
+        ("SOMETHING_ELSE", "zzqx-unlisted", r"[A-Za-z]+"),
     ]
     ALIASES = [
         ("NAME", "PERSON"),
@@ -108,6 +108,46 @@ class ReplacementByLabelTest(unittest.TestCase):
             with self.subTest(alias=alias):
                 self.assertEqual(self._fake(alias, original), self._fake(canonical, original))
                 self.assertEqual(self._fake(alias.lower(), original), self._fake(canonical, original))
+
+    def test_each_label_draws_from_its_own_faker_provider(self):
+        class _Provider:
+            """Stands in for Faker: every provider returns its own name."""
+
+            def seed_instance(self, _seed):
+                pass
+
+            def __getattr__(self, provider):
+                return lambda *args, **kwargs: f"<{provider}>"
+
+        expected = {
+            "PERSON": "<name>",
+            "EMAIL_ADDRESS": "<email>",
+            "PHONE_NUMBER": "<phone_number>",
+            "LOCATION": "<city>",
+            "US_SSN": "<ssn>",
+            "DATE_TIME": "<date>",
+            "URL": "<url>",
+            "MEDICAL_RECORD_NUMBER": "MRN<numerify>",
+            "HOSPITAL": "<last_name> Medical Center",
+            "SOMETHING_ELSE": "<word>",
+        }
+        for label, value in expected.items():
+            with self.subTest(label=label):
+                got = openmed_tools._fake_value(label, "the ides of March", _Provider(), seed="s", key=b"k")
+                self.assertEqual(got, value)
+        self.assertEqual(openmed_tools._fake_value("IP_ADDRESS", "203.0.113.77", _Provider(), "s", b"k"), "<ipv4>")
+        self.assertEqual(openmed_tools._fake_value("IP_ADDRESS", "2001:db8::1", _Provider(), "s", b"k"), "<ipv6>")
+
+    def test_different_values_get_different_replacements_and_equal_values_the_same(self):
+        text = "Ann Lee saw Bo Park. Ann Lee left."
+        spans = [PiiEntity("PERSON", "Ann Lee", 0, 7, 1.0), PiiEntity("PERSON", "Bo Park", 12, 19, 1.0),
+                 PiiEntity("PERSON", "Ann Lee", 21, 28, 1.0)]
+        with mock.patch.object(openmed_tools, "extract_pii", return_value=spans):
+            out = deidentify(text, method="replace", hash_key=b"k")
+        first, rest = out.split(" saw ")
+        second, third = rest.split(". ")
+        self.assertNotEqual(first, second)
+        self.assertEqual(third, f"{first} left.")
 
     def test_without_faker_the_label_placeholder_is_used(self):
         self.assertEqual(openmed_tools._fake_value("PERSON", "John Smith", None, seed="s", key=b"k"), "[PERSON]")
