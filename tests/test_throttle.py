@@ -1,6 +1,8 @@
 """Unit tests for the failed-login limiter. Standard library only."""
 
+import math
 from pathlib import Path
+import random
 import sys
 import threading
 import unittest
@@ -118,14 +120,64 @@ class LoginThrottleTest(unittest.TestCase):
         self.throttle.reset("b")
         self.assertEqual(self.throttle.begin("newer"), 0)
 
-    def test_a_full_table_is_swept_once_per_expiry_not_once_per_refusal(self):
+    def test_taking_back_an_attempt_can_free_a_slot_sooner(self):
+        self.throttle.begin("a")
+        self.now += 20
         for key in ("a", "b", "c", "d"):
             self.throttle.begin(key)
-        self.throttle.begin("new")
-        first = self.throttle._full_until
-        self.now += 5
-        self.assertEqual(self.throttle.begin("newer"), 55)
-        self.assertEqual(self.throttle._full_until, first)
+        self.assertEqual(self.throttle.begin("new"), 60)
+        # "a" is left with its first attempt only, which expires 20 seconds earlier.
+        self.throttle.undo("a")
+        self.now += 41
+        self.assertEqual(self.throttle.begin("new"), 0)
+
+
+class AgainstAModelTest(unittest.TestCase):
+    """Random sequences of calls, checked against the rules written out plainly."""
+
+    def walk(self, seed):
+        rng = random.Random(seed)  # noqa: S311 - a repeatable sequence for a test
+        now = [1000.0]
+        limit, window, max_keys = rng.randint(1, 6), rng.choice([30, 60, 300]), rng.randint(1, 8)
+        throttle = LoginThrottle(limit, window, max_keys=max_keys, clock=lambda: now[0])
+        counted = {}  # key -> times of attempts counted and not taken back, still in the window
+        keys = [f"k{i}" for i in range(rng.randint(2, 14))]
+        for step in range(200):
+            now[0] += rng.choice([0, 0, 0.5, 1, 7, window / 3, window + 1])
+            counted = {key: [t for t in times if t > now[0] - window] for key, times in counted.items()}
+            counted = {key: times for key, times in counted.items() if times}
+            call, key = rng.choice(["begin"] * 6 + ["undo", "reset", "retry_after"]), rng.choice(keys)
+            where = (seed, step, call, key)
+            at_limit = len(counted.get(key, [])) >= limit
+            if call == "begin":
+                wait = throttle.begin(key)
+                no_room = key not in counted and len(counted) >= max_keys
+                self.assertEqual(wait > 0, at_limit or no_room, where)
+                if at_limit:
+                    self.assertEqual(wait, max(1, math.ceil(counted[key][0] + window - now[0])), where)
+                elif no_room:
+                    soonest = min(times[-1] for times in counted.values())
+                    self.assertEqual(wait, max(1, math.ceil(soonest + window - now[0])), where)
+                else:
+                    counted.setdefault(key, []).append(now[0])
+            elif call == "undo":
+                throttle.undo(key)
+                if key in counted:
+                    counted[key].pop()
+            elif call == "reset":
+                throttle.reset(key)
+                counted.pop(key, None)
+            else:
+                self.assertEqual(throttle.retry_after(key) > 0, at_limit, where)
+            counted = {key: times for key, times in counted.items() if times}
+            # Nothing still in its window was forgotten, and the table stays bounded.
+            kept = {key: [t for t in times if t > now[0] - window] for key, times in throttle._failures.items()}
+            self.assertEqual({key: times for key, times in kept.items() if times}, counted, where)
+            self.assertLessEqual(len(throttle._failures), max_keys, where)
+
+    def test_three_hundred_random_sequences(self):
+        for seed in range(300):
+            self.walk(seed)
 
 
 if __name__ == "__main__":

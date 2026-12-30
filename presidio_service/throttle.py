@@ -40,8 +40,6 @@ class LoginThrottle:
         self._max_keys = max_keys
         self._clock = clock
         self._failures: OrderedDict[str, deque[float]] = OrderedDict()
-        # While the table is full: the time before which no key leaves it.
-        self._full_until = 0.0
         self._lock = threading.Lock()
 
     def _recent(self, key: str) -> deque[float]:
@@ -68,20 +66,19 @@ class LoginThrottle:
             return self._wait(self._recent(key))
 
     def _wait_for_room(self) -> int:
-        """Seconds until the full table has room; 0 once expired keys were dropped.
+        """Drop keys whose window has passed; return the seconds until the table has room.
 
-        Caller holds the lock. The sweep over every key runs at most once per
-        expiry: its answer is kept until then.
+        0 when dropping made room. Caller holds the lock. This looks at every
+        key, and is reached only when the table is full.
         """
         now = self._clock()
-        if now >= self._full_until:
-            cutoff = now - self.window_seconds
-            for stale in [key for key, failures in self._failures.items() if failures[-1] <= cutoff]:
-                del self._failures[stale]
-            if len(self._failures) < self._max_keys:
-                return 0
-            self._full_until = min(failures[-1] for failures in self._failures.values()) + self.window_seconds
-        return max(1, math.ceil(self._full_until - now))
+        cutoff = now - self.window_seconds
+        for stale in [key for key, failures in self._failures.items() if failures[-1] <= cutoff]:
+            del self._failures[stale]
+        if len(self._failures) < self._max_keys:
+            return 0
+        soonest = min(failures[-1] for failures in self._failures.values())
+        return max(1, math.ceil(soonest + self.window_seconds - now))
 
     def begin(self, key: str) -> int:
         """Count an attempt for ``key`` unless it is blocked.
