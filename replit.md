@@ -55,6 +55,21 @@ Run the demo: `python -m anonymize_data`.
 The workflow runs: `cd presidio_service && python app.py` on port 5000.
 Production deployment uses Gunicorn on the same port.
 
+## Settings on Replit
+
+The service does not start until three Secrets exist: `PRESIDIO_SESSION_SECRET`,
+`PRESIDIO_USERNAME` and `PRESIDIO_PASSWORD_HASH`. `presidio_service/README.md` shows how to
+generate them. Set them in the Secrets pane, never in a file.
+
+- `PRESIDIO_TRUSTED_PROXIES` defaults to `1`, which is right here: Replit puts one proxy in front
+  of the app.
+- The service refuses to be shown inside another site's frame, so the workspace preview pane
+  stays blank. Open the app in its own tab. To use the pane, set `PRESIDIO_FRAME_ANCESTORS` to the
+  origin of the page that frames the preview (the workspace, `https://replit.com`). The published
+  site opens in its own tab and needs nothing.
+- Login limits are counted per worker and per instance (see the README, "Login limits and
+  sessions").
+
 ## Key Files
 
 - `presidio_service/app.py` — Flask application entry point (web UI + JSON API)

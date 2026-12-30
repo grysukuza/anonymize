@@ -47,12 +47,32 @@ class OptionalSettingsTest(unittest.TestCase):
             ("PRESIDIO_TRUSTED_PROXIES", "9"),
             ("PRESIDIO_TRUSTED_PROXIES", "-1"),
             ("PRESIDIO_MAX_TEXT_CHARS", "10"),
+            # str.isdigit() accepts these; int() rejects the first and reads the second as 3.
+            ("PRESIDIO_SESSION_HOURS", "\u00b2"),
+            ("PRESIDIO_TRUSTED_PROXIES", "\u0663"),
+            ("PRESIDIO_MAX_TEXT_CHARS", "9" * 5000),
         ]:
             with self.subTest(name=name, value=value), self.assertRaisesRegex(RuntimeError, name):
                 load_security_config({**BASE, name: value})
 
+    def test_frame_ancestors_accepts_none_spelled_out_and_ports(self):
+        for value in ("'none'", "https://ok.example:8443", "'self' https://*.ok.example"):
+            with self.subTest(value=value):
+                config = load_security_config({**BASE, "PRESIDIO_FRAME_ANCESTORS": value})
+                self.assertEqual(config.frame_ancestors, value)
+
     def test_frame_ancestors_rejects_anything_but_csp_sources(self):
-        for value in ("*", "http://insecure.example", "https://ok.example; script-src *", "'unsafe-inline'"):
+        for value in (
+            "*",
+            "https://*",
+            "https://*.*",
+            "https://a.*.example",
+            "https://nodot",
+            "http://insecure.example",
+            "https://ok.example; script-src *",
+            "'unsafe-inline'",
+            "'none' https://ok.example",
+        ):
             with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "PRESIDIO_FRAME_ANCESTORS"):
                 load_security_config({**BASE, "PRESIDIO_FRAME_ANCESTORS": value})
 

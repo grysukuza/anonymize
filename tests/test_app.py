@@ -4,9 +4,12 @@ Run with: ``pytest tests/test_app.py``
 (requires presidio + the ``en_core_web_lg`` spaCy model).
 """
 
+from collections import Counter
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import unittest
 
 try:
@@ -178,6 +181,34 @@ def test_non_json_content_type_is_refused(logged_in):
     assert "error" in res.get_json()
 
 
+@pytest.mark.parametrize("path", ["/anonymize", "/pii/extract", "/pii/deidentify"])
+def test_text_with_half_a_surrogate_pair_is_a_400(logged_in, path):
+    res = logged_in.post(path, json={"text": "Jane Roe \ud800 MRN 4471920"})
+    assert res.status_code == 400
+    assert "Unicode" in res.get_json()["error"]
+
+
+def test_thousands_of_nested_brackets_are_a_400(client):
+    res = client.post("/login", data="[" * 200_000, content_type="application/json")
+    assert res.status_code == 400
+    assert res.get_json() == {"error": "Request body must be a JSON object."}
+
+
+def test_a_number_too_long_to_adjust_is_refused(logged_in):
+    body = {"text": "Count " + "7" * 5000, "adjust_numbers": True, "number_delta": 1}
+    res = logged_in.post("/anonymize", json=body)
+    assert res.status_code == 400
+    assert "adjust_numbers" in res.get_json()["error"]
+
+
+def test_a_body_of_twelve_byte_escapes_under_the_text_limit_is_not_too_large(client):
+    # json= writes each of these characters as twelve bytes. The body goes to
+    # /login so that only its size is tested, not how long detection takes.
+    padding = "\U0001f600" * (app_module.security_config.max_text_chars * 6 // 10)
+    res = client.post("/login", json={"username": USERNAME, "password": "wrong", "padding": padding})
+    assert res.status_code == 401
+
+
 def test_text_over_the_limit_is_refused(logged_in):
     too_long = "a" * (app_module.security_config.max_text_chars + 1)
     for path in ("/anonymize", "/pii/extract", "/pii/deidentify"):
@@ -215,6 +246,7 @@ def test_unknown_route_and_wrong_method_answer_in_json(client):
     assert client.get("/nope").get_json() == {"error": "Not Found"}
     res = client.get("/anonymize")
     assert res.status_code == 405 and "error" in res.get_json()
+    assert "POST" in res.headers["Allow"]
 
 
 def test_unexpected_error_is_json_and_does_not_echo_the_request(logged_in, monkeypatch):
@@ -237,6 +269,58 @@ def test_login_is_paused_after_repeated_failures(client):
     assert client.get("/session").get_json()["authenticated"] is False
 
 
+def _login_from(client, address, password):
+    # The app trusts one proxy by default, so the address it sees is this header.
+    return client.post(
+        "/login", json={"username": USERNAME, "password": password}, headers={"X-Forwarded-For": address}
+    )
+
+
+def test_wrong_passwords_sent_at_the_same_moment_cannot_exceed_the_limit():
+    app_module.ip_throttle.reset()
+    app_module.username_throttle.reset()
+    start = threading.Barrier(20)
+    statuses = []
+
+    def guess():
+        with app.test_client() as one_client:
+            start.wait()
+            statuses.append(one_client.post("/login", json={"username": USERNAME, "password": "wrong"}).status_code)
+
+    threads = [threading.Thread(target=guess) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert Counter(statuses) == {401: 5, 429: 15}
+
+
+def test_twenty_failures_for_one_username_pause_it_from_every_address(client):
+    for n in range(20):
+        assert _login_from(client, f"203.0.113.{n // 4}", "wrong").status_code == 401
+    res = _login_from(client, "198.51.100.9", PASSWORD)
+    assert res.status_code == 429
+    # Nothing was checked, so the refusal does not count against that address.
+    assert app_module.ip_throttle.begin("198.51.100.9") == 0
+
+
+def test_a_successful_login_leaves_other_addresses_failures_counted(client):
+    for n in range(16):
+        _login_from(client, f"203.0.113.{n // 4}", "wrong")
+    assert _login_from(client, "198.51.100.9", PASSWORD).status_code == 200
+    for n in range(4):
+        assert _login_from(client, f"203.0.113.{10 + n}", "wrong").status_code == 401
+    assert _login_from(client, "198.51.100.9", PASSWORD).status_code == 429
+
+
+@pytest.mark.parametrize("field", ["username", "password"])
+def test_half_a_surrogate_pair_in_a_login_is_a_counted_401(client, field):
+    body = {"username": USERNAME, "password": PASSWORD, field: "\ud800"}
+    for _ in range(5):
+        assert client.post("/login", json=body).status_code == 401
+    assert client.post("/login", json=body).status_code == 429
+
+
 def test_successful_login_clears_the_failure_count(client):
     for _ in range(4):
         client.post("/login", json={"username": USERNAME, "password": "wrong"})
@@ -250,6 +334,36 @@ def test_successful_login_clears_the_failure_count(client):
                                   {"username": USERNAME, "password": "x" * 5000}])
 def test_malformed_login_is_a_401(client, body):
     assert client.post("/login", json=body).status_code == 401
+
+
+def test_a_session_ends_a_fixed_time_after_sign_in_however_fresh_its_cookie(client):
+    with client.session_transaction() as stored:
+        stored["authenticated"] = True
+        stored["username"] = USERNAME
+        stored["signed_in_at"] = int(time.time()) - app_module.SESSION_SECONDS - 1
+    assert client.get("/session").get_json() == {"authenticated": False, "username": None}
+    assert client.post("/anonymize", json={"text": SAMPLE}).status_code == 401
+
+
+def test_a_session_with_no_sign_in_time_is_not_signed_in(client):
+    with client.session_transaction() as stored:
+        stored["authenticated"] = True
+        stored["username"] = USERNAME
+    assert client.get("/session").get_json()["authenticated"] is False
+
+
+def test_using_a_session_does_not_push_its_expiry_back(logged_in):
+    for res in (logged_in.get("/session"), logged_in.post("/pii/extract", json={"text": SAMPLE})):
+        assert res.status_code == 200
+        assert "Set-Cookie" not in res.headers
+
+
+def test_a_session_one_minute_short_of_its_lifetime_still_works(client):
+    with client.session_transaction() as stored:
+        stored["authenticated"] = True
+        stored["username"] = USERNAME
+        stored["signed_in_at"] = int(time.time()) - app_module.SESSION_SECONDS + 60
+    assert client.get("/session").get_json() == {"authenticated": True, "username": USERNAME}
 
 
 def test_session_cookie_is_secure_only_over_https(client):

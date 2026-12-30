@@ -31,18 +31,24 @@ def _optional_int(env: Mapping[str, str], name: str, default: int, low: int, hig
     raw = env.get(name, "").strip()
     if not raw:
         return default
-    if not raw.isdigit() or not low <= int(raw) <= high:
+    # ASCII digits only: str.isdigit() also accepts "²" and "٣".
+    if not re.fullmatch(r"[0-9]{1,9}", raw) or not low <= int(raw) <= high:
         raise RuntimeError(f"{name} must be a whole number from {low} to {high}.")
     return int(raw)
 
 
 def _frame_ancestors(env: Mapping[str, str]) -> str:
     raw = env.get("PRESIDIO_FRAME_ANCESTORS", "").strip()
-    if not raw:
+    if not raw or raw == "'none'":
         return "'none'"
-    # The value goes into a response header, so accept only CSP source tokens.
-    if not all(re.fullmatch(r"'self'|https://[A-Za-z0-9*.-]+(?::\d+)?", token) for token in raw.split()):
-        raise RuntimeError("PRESIDIO_FRAME_ANCESTORS must be a space-separated list of 'self' or https:// origins.")
+    # The value goes into a response header, so accept only CSP source tokens:
+    # 'self', or an https origin whose host may start with one "*." label.
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    origin = rf"https://(?:\*\.)?{label}(?:\.{label})+(?::\d{{1,5}})?"
+    if not all(re.fullmatch(rf"'self'|{origin}", token) for token in raw.split()):
+        raise RuntimeError(
+            "PRESIDIO_FRAME_ANCESTORS must be 'none', or a space-separated list of 'self' and https:// origins."
+        )
     return raw
 
 

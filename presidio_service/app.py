@@ -6,6 +6,8 @@ import hmac
 from pathlib import Path
 import re
 import sys
+import time
+import traceback
 
 from flask import Flask, jsonify, render_template, request, session
 from flask.sessions import SecureCookieSessionInterface
@@ -29,6 +31,8 @@ except ModuleNotFoundError:
 LANGUAGES = ("en",)
 MAX_DATE_SHIFT_DAYS = 36_500
 MAX_NUMBER_DELTA = 10**9
+# Python refuses to convert longer digit runs to a number and back.
+MAX_NUMBER_DIGITS = 4000
 MAX_PASSWORD_CHARS = 1024
 PLACEHOLDER = "<PII>"
 PLACEHOLDER_ADJUSTED = "<PII_ADJUSTED>"
@@ -40,9 +44,13 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=security_config.session_hours),
-    # JSON escapes can take six bytes per character.
-    MAX_CONTENT_LENGTH=security_config.max_text_chars * 6 + 16_384,
+    # Re-sending the cookie on every response would push its expiry back each
+    # time, so a session in use would never end.
+    SESSION_REFRESH_EACH_REQUEST=False,
+    # A JSON escape can take twelve bytes for one character (a surrogate pair).
+    MAX_CONTENT_LENGTH=security_config.max_text_chars * 12 + 16_384,
 )
+SESSION_SECONDS = security_config.session_hours * 3600
 if security_config.trusted_proxies:
     # Behind a TLS-terminating proxy (Replit, most hosts) the client address
     # and scheme arrive in X-Forwarded-* headers.
@@ -65,7 +73,9 @@ class _SessionInterface(SecureCookieSessionInterface):
 app.session_interface = _SessionInterface()
 
 # Five wrong passwords from one address, or twenty for one username from
-# anywhere, pause logins for that key for five minutes.
+# anywhere, pause logins for that key for five minutes. The second limit is
+# what holds when an attacker has many addresses; its cost is that anyone can
+# keep the account's login paused by failing on purpose (README, "Login limits").
 ip_throttle = LoginThrottle(max_failures=5, window_seconds=300)
 username_throttle = LoginThrottle(max_failures=20, window_seconds=300)
 
@@ -96,13 +106,21 @@ def _api_error(err: ApiError):
 
 @app.errorhandler(HTTPException)
 def _http_error(err: HTTPException):
-    return jsonify({"error": err.name}), err.code
+    response = jsonify({"error": err.name})
+    response.status_code = err.code
+    # Keep the headers the status relies on, such as Allow on a 405.
+    for name, value in err.get_headers():
+        if name.lower() not in ("content-type", "content-length"):
+            response.headers[name] = value
+    return response
 
 
 @app.errorhandler(Exception)
 def _unexpected_error(err: Exception):
-    # Log the type only: an exception message can quote the request text.
-    app.logger.error("Unhandled %s on %s", type(err).__name__, request.path)
+    # Log the type and where it was raised, never the message: an exception
+    # message can quote the request text.
+    where = "".join(traceback.format_tb(err.__traceback__))
+    app.logger.error("Unhandled %s on %s\n%s", type(err).__name__, request.path, where)
     return jsonify({"error": "Internal error."}), 500
 
 
@@ -121,7 +139,14 @@ def _security_headers(response):
 
 
 def _is_logged_in() -> bool:
-    return bool(session.get("authenticated"))
+    """True for a session that was signed in less than the session lifetime ago.
+
+    The lifetime runs from login, not from the last request.
+    """
+    signed_in_at = session.get("signed_in_at")
+    if not session.get("authenticated") or not isinstance(signed_in_at, int):
+        return False
+    return time.time() - signed_in_at < SESSION_SECONDS
 
 
 def _require_login() -> None:
@@ -137,10 +162,23 @@ def _json_body() -> dict:
     """
     if not request.is_json:
         raise ApiError(415, "Send JSON with Content-Type: application/json.")
-    data = request.get_json(silent=True)
+    try:
+        data = request.get_json(silent=True)
+    except RecursionError:
+        # Thousands of nested brackets.
+        data = None
     if not isinstance(data, dict):
         raise ApiError(400, "Request body must be a JSON object.")
     return data
+
+
+def _is_utf8(value: str) -> bool:
+    """False for a string holding half of a surrogate pair, which JSON can carry."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _parse_int(value, default: int = 0) -> int | None:
@@ -169,6 +207,8 @@ def _text_field(data: dict) -> str:
         raise ApiError(400, "'text' must be a string.")
     if len(text) > security_config.max_text_chars:
         raise ApiError(413, f"'text' is longer than {security_config.max_text_chars} characters.")
+    if not _is_utf8(text):
+        raise ApiError(400, "'text' holds characters that are not valid Unicode.")
     return text
 
 
@@ -191,7 +231,11 @@ def _adjust_numbers(text: str, delta: int) -> str:
         return text
 
     def replace_number(match: re.Match) -> str:
-        return str(int(match.group(0)) + delta)
+        digits = match.group(0)
+        if len(digits) > MAX_NUMBER_DIGITS:
+            # Refuse instead of leaving one number unadjusted without saying so.
+            raise ApiError(400, f"'adjust_numbers' cannot change a number longer than {MAX_NUMBER_DIGITS} digits.")
+        return str(int(digits) + delta)
 
     return re.sub(r"\d+", replace_number, text)
 
@@ -239,28 +283,42 @@ def login():
     if not isinstance(username, str) or not isinstance(password, str) or len(password) > MAX_PASSWORD_CHARS:
         raise ApiError(401, "Invalid username or password.")
 
+    # Each attempt is counted before its password is checked, so guesses sent
+    # at the same moment cannot all slip under the limit. Only a correct
+    # password takes its count back; an attempt that fails for any reason,
+    # an exception included, stays counted.
     ip_key = request.remote_addr or "unknown"
     username_key = username.lower()[:128]
-    wait = max(ip_throttle.retry_after(ip_key), username_throttle.retry_after(username_key))
+    wait = ip_throttle.begin(ip_key)
     if wait:
         return _too_many_attempts(wait)
+    wait = username_throttle.begin(username_key)
+    if wait:
+        # Nothing was checked, so this is not a wrong guess from this address.
+        ip_throttle.undo(ip_key)
+        return _too_many_attempts(wait)
 
-    # The hash runs even for an unknown username, so the response time does
-    # not reveal which usernames exist.
+    # No stored credential can hold half a surrogate pair. The hash runs for
+    # every other username, known or not, so the response time does not
+    # reveal which usernames exist.
+    if not (_is_utf8(username) and _is_utf8(password)):
+        raise ApiError(401, "Invalid username or password.")
     username_ok = hmac.compare_digest(username.encode("utf-8"), security_config.username.encode("utf-8"))
     password_ok = check_password_hash(security_config.password_hash, password)
     if not (username_ok and password_ok):
-        ip_throttle.record_failure(ip_key)
-        username_throttle.record_failure(username_key)
         raise ApiError(401, "Invalid username or password.")
 
+    # This address knew the password, so its earlier slips are forgotten. The
+    # username's count only loses this attempt: other addresses' wrong guesses
+    # still stand.
     ip_throttle.reset(ip_key)
-    username_throttle.reset(username_key)
+    username_throttle.undo(username_key)
     # Start from an empty session so a cookie planted before login is not kept.
     session.clear()
     session.permanent = True
     session["authenticated"] = True
     session["username"] = username
+    session["signed_in_at"] = int(time.time())
     return jsonify({"status": "ok", "username": username}), 200
 
 
@@ -272,7 +330,8 @@ def logout():
 
 @app.get("/session")
 def session_state():
-    return jsonify({"authenticated": _is_logged_in(), "username": session.get("username")}), 200
+    logged_in = _is_logged_in()
+    return jsonify({"authenticated": logged_in, "username": session.get("username") if logged_in else None}), 200
 
 
 @app.post("/anonymize")

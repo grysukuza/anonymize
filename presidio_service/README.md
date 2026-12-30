@@ -39,10 +39,10 @@ characters; `PRESIDIO_PASSWORD_HASH` must be a Werkzeug scrypt or PBKDF2 hash.
 | Variable | Default | What it does |
 |---|---|---|
 | `ANONYMIZE_HASH_KEY` | random per process | Secret key behind `hash` tokens and `replace` values. Set it when the same input must give the same output after a restart (for example to join records). Without it nobody outside the process can reproduce the output, but it changes on every restart. |
-| `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts. 1 to 720. |
-| `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. Set `0` when clients connect to the service directly. |
+| `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts, counted from sign-in. Using the service does not extend it. 1 to 720. |
+| `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. **Set `0` when clients connect to the service directly**: with `1` and no proxy, a client can write those headers itself, which gets it past the per-address login limit (the per-username limit still holds) and marks its own cookie `Secure` over plain HTTP. |
 | `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. A 100,000-character note takes a few seconds. |
-| `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame, as `'self'` or `https://` origins separated by spaces. The default refuses all framing. |
+| `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame: `'none'`, or `'self'` and `https://` origins separated by spaces. A host may start with `*.`. The default refuses all framing. |
 
 A malformed value stops the service at startup.
 
@@ -122,15 +122,34 @@ Every `POST` except `/logout` takes a JSON object with
 
 | Status | When |
 |---|---|
-| 400 | Missing or wrongly typed field, unknown `method` or `lang` |
+| 400 | Missing or wrongly typed field, unknown `method` or `lang`, text that is not valid Unicode, a number too long for `adjust_numbers` |
 | 401 | Not logged in, or wrong username or password |
 | 413 | `text` longer than `PRESIDIO_MAX_TEXT_CHARS` |
 | 415 | Body not sent as JSON |
 | 429 | Too many failed logins; `Retry-After` gives the wait in seconds |
 
-Five wrong passwords from one address, or twenty for one username, pause
-logins for that address or username for five minutes. Responses are sent with
-`Cache-Control: no-store`.
+Responses are sent with `Cache-Control: no-store`.
+
+### Login limits and sessions
+
+Five wrong passwords from one address, or twenty for one username from any
+address, pause logins for that address or username for five minutes. An
+attempt is counted before its password is checked, so guesses sent at the same
+moment cannot get past the limit.
+
+- The counts are kept per worker process (and per instance on an autoscaled
+  host), so the real ceiling is the limit times the number of workers.
+- The per-username limit is what holds against an attacker with many
+  addresses. Its cost: anyone who knows the username can keep its login
+  paused by failing on purpose, about four requests a minute. Sessions already
+  signed in keep working, and the pause ends five minutes after the failures
+  stop.
+- A session ends `PRESIDIO_SESSION_HOURS` after sign-in, whether or not it is
+  in use.
+- The session is a signed cookie with no record on the server. Logging out
+  clears it in that browser; a copy of the cookie taken beforehand stays valid
+  until the session ends. Changing `PRESIDIO_SESSION_SECRET` ends every
+  session at once.
 
 ### Health Check
 GET /health
@@ -236,8 +255,13 @@ docker build -f presidio_service/Dockerfile -t presidio-service .
 
 ### Run Container
 ```bash
-docker run --env-file /secure/path/presidio.env -p 5000:5000 presidio-service
+docker run --env-file /secure/path/presidio.env -e PRESIDIO_TRUSTED_PROXIES=0 -p 5000:5000 presidio-service
 ```
 
 The env file must define the three required variables above and remain outside
-the image and source repository. The container runs as an unprivileged user.
+the image and source repository. The container runs as an unprivileged user
+(uid 10001).
+
+`-p 5000:5000` lets clients reach the service directly, hence
+`PRESIDIO_TRUSTED_PROXIES=0`. Leave it out when a reverse proxy that
+terminates TLS sits in front.
