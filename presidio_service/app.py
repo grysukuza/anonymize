@@ -99,9 +99,7 @@ CONTENT_SECURITY_POLICY = (
 # spaCy model load.
 get_analyzer()
 set_pattern_timeout(security_config.pattern_seconds)
-# Refuse to start if a pattern timeout would go unnoticed (a changed Presidio
-# or logging setup), instead of finding out from a note that came back partly
-# scanned.
+# Raises, so the service does not start, if a pattern timeout would go unnoticed.
 confirm_timeouts_are_seen()
 
 
@@ -121,8 +119,7 @@ def _api_error(err: ApiError):
 
 @app.errorhandler(DetectionIncomplete)
 def _detection_incomplete(err: DetectionIncomplete):
-    # A partial scan would send back text with identifiers still in it.
-    # The reason names a pattern, never the text.
+    # Safe to log: the message names a pattern, never the text.
     app.logger.warning("Scan refused: %s", err)
     message = "The text could not be fully scanned in time, so nothing was returned. Send it in smaller parts."
     return jsonify({"error": message}), 422

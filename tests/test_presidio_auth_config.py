@@ -28,11 +28,7 @@ def presidio_limits():
 
 @contextlib.contextmanager
 def real_presidio_left_as_it_was():
-    """Undo what loading the app does to Presidio where the real one is installed.
-
-    Two things outlive the load: the time limits in Presidio's modules and the
-    handlers on its logger.
-    """
+    """Put Presidio's logger handlers and module time limits back as they were before the app was loaded."""
     presidio_log = logging.getLogger("presidio-analyzer")
     handlers = list(presidio_log.handlers)
     limits = presidio_limits()
@@ -167,8 +163,8 @@ class SecurityConfigTests(unittest.TestCase):
                 self.nlp_engine = types.SimpleNamespace(nlp={})
 
             def analyze(self, text, language, ad_hoc_recognizers=()):
-                # The service's startup probe is a pattern that cannot finish.
-                # This is the warning Presidio logs when it gives up on one.
+                # Only the startup probe passes ad_hoc_recognizers. This is
+                # Presidio's timeout warning, word for word.
                 if ad_hoc_recognizers and timeouts_are_logged:
                     logging.getLogger("presidio-analyzer").warning(
                         "Regex pattern '%s' timed out after %s seconds, skipping.", "timeout_probe", 0.01
