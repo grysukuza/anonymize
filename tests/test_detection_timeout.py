@@ -4,6 +4,7 @@ import contextlib
 import logging
 import sys
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -45,13 +46,11 @@ class PatternTimeoutTest(unittest.TestCase):
                 run(SLOW)
 
     def test_a_web_address_after_a_slow_stretch_is_not_returned_half_redacted(self):
-        # Before this check the call returned "...[UNIQUE_ID].k2clinic.io": the
-        # address pattern had run out of time, so only the digits were caught.
+        # With the address pattern out of time, only the digits in the host name are caught.
         with self.assertRaises(DetectionIncomplete):
             deidentify("a." * 9_900 + "@\nPortal: jroe-4471920.k2clinic.io")
 
     def test_the_one_shot_pipeline_refuses_when_only_its_second_scan_was_cut_short(self):
-        # It scans a note with numeric dates twice, and either scan can run out of time.
         class Scanner:
             scans = 0
 
@@ -98,7 +97,6 @@ class PatternTimeoutTest(unittest.TestCase):
             core.analyze("Jane Roe")
 
     def test_a_scan_started_inside_another_does_not_erase_the_outer_record(self):
-        # A log handler that de-identifies what it logs scans inside a scan.
         class Scanner:
             def analyze(self, text, language):
                 if text == "outer":
@@ -174,10 +172,63 @@ class PatternTimeoutTest(unittest.TestCase):
 
     def test_a_logger_that_lost_the_watch_is_refused(self):
         log = logging.getLogger("presidio-analyzer")
-        log.removeHandler(core._TIMEOUT_WATCH)
-        self.addCleanup(log.addHandler, core._TIMEOUT_WATCH)
-        with self.assertRaisesRegex(RuntimeError, "handler"):
+        others = [handler for handler in log.handlers if handler is not core._TIMEOUT_WATCH]
+        with mock.patch.object(log, "handlers", others), self.assertRaisesRegex(RuntimeError, "removed"):
             extract_pii(SLOW)
+
+    def test_the_watch_reads_a_record_before_any_other_handler(self):
+        log = logging.getLogger("presidio-analyzer")
+        self.assertIs(log.handlers[0], core._TIMEOUT_WATCH)
+
+        class Rewrites(logging.Handler):
+            def emit(self, record):
+                record.msg, record.args = "[redacted]", ()
+
+        with (
+            mock.patch.object(log, "handlers", [Rewrites(), *log.handlers]),
+            self.assertRaisesRegex(RuntimeError, "behind another handler"),
+        ):
+            extract_pii(SLOW)
+        self.assertEqual(deidentify(QUICK), "[PERSON], [MEDICAL_RECORD_NUMBER].")
+
+    def test_a_timeout_warning_outside_a_scan_raises_nothing(self):
+        log = logging.getLogger("presidio-analyzer")
+
+        def presidio_times_out_elsewhere():
+            log.warning("Regex pattern '%s' timed out after %s seconds, skipping.", "stand_in", 1)
+
+        presidio_times_out_elsewhere()  # no scan has run on this thread
+        with self.assertRaises(DetectionIncomplete):
+            extract_pii(SLOW)
+        presidio_times_out_elsewhere()  # after a refused scan
+
+        class Broken:
+            def analyze(self, text, language):
+                raise OSError("model file unreadable")
+
+        with mock.patch.object(core, "get_analyzer", return_value=Broken()), self.assertRaises(OSError):
+            core.analyze(QUICK)
+        presidio_times_out_elsewhere()  # after a scan that failed for another reason
+
+    def test_a_timeout_warning_with_named_arguments_is_still_a_timeout(self):
+        class Scanner:
+            def analyze(self, text, language):
+                logging.getLogger("presidio-analyzer").warning("Regex pattern '%(name)s' timed out", {"name": "x"})
+                return ["found"]
+
+        with (
+            mock.patch.object(core, "get_analyzer", return_value=Scanner()),
+            self.assertRaisesRegex(DetectionIncomplete, "outside the named patterns"),
+        ):
+            core.analyze(QUICK)
+
+    def test_a_module_that_only_shares_presidios_name_prefix_is_left_alone(self):
+        lookalike = types.ModuleType("presidio_analyzer_plugin")
+        lookalike.REGEX_TIMEOUT_SECONDS = 60
+        with mock.patch.dict(sys.modules, {"presidio_analyzer_plugin": lookalike}):
+            set_pattern_timeout(7)
+            self.assertEqual(deidentify(QUICK), "[PERSON], [MEDICAL_RECORD_NUMBER].")
+        self.assertEqual(lookalike.REGEX_TIMEOUT_SECONDS, 60)
 
     def test_a_watch_that_was_turned_down_or_filtered_is_refused(self):
         watch = core._TIMEOUT_WATCH
@@ -200,7 +251,7 @@ class PatternTimeoutTest(unittest.TestCase):
         from presidio_analyzer.predefined_recognizers.generic import iban_recognizer
 
         with mock.patch.object(iban_recognizer, "logger", logging.getLogger("presidio-renamed")):
-            with self.assertRaisesRegex(RuntimeError, "replaced"):
+            with self.assertRaisesRegex(RuntimeError, "logs to a different logger"):
                 extract_pii(QUICK)
             with self.assertRaisesRegex(RuntimeError, "went unnoticed"):
                 confirm_timeouts_are_seen()
@@ -219,7 +270,6 @@ class PatternTimeoutTest(unittest.TestCase):
             for name, module in sys.modules.items()
             if name.startswith("presidio_analyzer") and hasattr(module, "REGEX_TIMEOUT_SECONDS")
         }
-        # The IBAN recognizer keeps its own copy, apart from the pattern recognizer's.
         self.assertIn("presidio_analyzer.pattern_recognizer", holders)
         self.assertIn("presidio_analyzer.predefined_recognizers.generic.iban_recognizer", holders)
         self.assertEqual(set(holders.values()), {7})
@@ -227,7 +277,6 @@ class PatternTimeoutTest(unittest.TestCase):
     def test_a_forced_timeout_is_noticed_on_the_installed_presidio(self):
         set_pattern_timeout(9)
         confirm_timeouts_are_seen()
-        # The limit in force before the check is back afterwards.
         self.assertEqual(pattern_recognizer.REGEX_TIMEOUT_SECONDS, 9)
 
     def test_the_check_fails_when_presidio_logs_the_timeout_somewhere_else(self):
