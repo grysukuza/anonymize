@@ -425,15 +425,27 @@ class TokenizerSearchTest(unittest.TestCase):
         self.assertEqual([token.text for token in tokenizer("Roe..")], ["Roe", ".."])
 
     def test_a_search_that_is_not_a_compiled_pattern_is_reported_too(self):
+        import functools
+
+        import regex
         import spacy
 
-        tokenizer = spacy.blank("en").tokenizer
-        spacys_own = tokenizer.url_match
-        tokenizer.url_match = lambda string: spacys_own(string)
-        with self.assertLogs("anonymize_data.core", "WARNING") as logged:
-            core._bound_tokenizer(tokenizer)
-        self.assertEqual(len(logged.output), 1)
-        self.assertIn("url_match", logged.output[0])
+        spacys_own = spacy.blank("en").tokenizer.url_match
+        slow = core._SLOW_SEARCHES["url_match"][0]
+        stand_ins = {
+            "a function": lambda string: spacys_own(string),
+            "a partial": functools.partial(spacys_own),
+            "a pattern of another library": regex.compile(slow + r"\S+").match,
+        }
+        for kind, stand_in in stand_ins.items():
+            with self.subTest(kind=kind):
+                tokenizer = spacy.blank("en").tokenizer
+                tokenizer.url_match = stand_in
+                with self.assertLogs("anonymize_data.core", "WARNING") as logged:
+                    core._bound_tokenizer(tokenizer)
+                self.assertEqual(len(logged.output), 1)
+                self.assertIn("url_match", logged.output[0])
+                self.assertIs(tokenizer.url_match.step, stand_in)
 
     def test_a_tokenizer_that_already_has_the_replacements_is_left_alone_in_silence(self):
         import spacy
@@ -454,6 +466,39 @@ class TokenizerSearchTest(unittest.TestCase):
             self.assertIn(quick, pattern, name)
             self.assertNotIn(slow, pattern, name)
 
+    def test_a_new_word_is_checked_for_a_web_address_with_the_replacement_too(self):
+        from spacy.lang import lex_attrs
+
+        slow, quick = core._SLOW_SEARCHES["url_match"]
+        pattern = lex_attrs.URL_MATCH.__self__.pattern
+        self.assertEqual(pattern, shared_tokenizer().url_match.__self__.pattern)
+        self.assertNotIn(slow, pattern)
+        with self.assertNoLogs("anonymize_data.core", "WARNING"):
+            core._quicken_like_url()
+        self.assertEqual(lex_attrs.URL_MATCH.__self__.pattern, pattern)
+        # One call, which no deadline can interrupt: with spaCy's own pattern it takes many times this long.
+        started = time.perf_counter()
+        self.assertFalse(lex_attrs.like_url("ab://" + ":" * 20_000 + "1.1"))
+        self.assertLess(time.perf_counter() - started, 0.5)
+
+    def test_a_spacy_that_checks_new_words_some_other_way_is_reported(self):
+        from spacy.lang import lex_attrs
+
+        for stand_in in (None, re.compile(r"\S+").match):
+            with (
+                self.subTest(stand_in=stand_in),
+                mock.patch.object(lex_attrs, "URL_MATCH", stand_in),
+                self.assertLogs("anonymize_data.core", "WARNING") as logged,
+            ):
+                core._quicken_like_url()
+                self.assertIs(lex_attrs.URL_MATCH, stand_in)
+            self.assertEqual(len(logged.output), 1)
+            self.assertIn("like_url", logged.output[0])
+
+    def test_an_engine_that_does_not_run_on_spacy_is_built_without_it(self):
+        with mock.patch.dict(sys.modules, {"spacy.lang.lex_attrs": None}), self.assertNoLogs("anonymize_data.core"):
+            core._quicken_like_url()
+
     def test_a_rewritten_pattern_keeps_its_flags(self):
         import spacy
 
@@ -464,7 +509,7 @@ class TokenizerSearchTest(unittest.TestCase):
         self.assertTrue(tokenizer.suffix_search("5MG"))
 
     def test_no_single_search_is_slow_on_a_long_stretch(self):
-        # Before the rewrite each of these took over a second.
+        # With spaCy's own patterns each of these takes several times the limit below.
         tokenizer = shared_tokenizer()
         for name, stretch in (("suffix_search", "." * 19_999 + "a"), ("url_match", "x:" * 10_000)):
             with self.subTest(step=name):
@@ -476,8 +521,8 @@ class TokenizerSearchTest(unittest.TestCase):
 class TokenizerBudgetTest(unittest.TestCase):
     """spaCy needs minutes to split some stretches that have no whitespace into words."""
 
-    # With no limit the first five keep the tokenizer busy for over half a minute each. The last takes
-    # two seconds, and took 42 before the suffix search was rewritten.
+    # With no limit the first five keep the tokenizer busy for many times the service's limit. The last
+    # did too before the suffix search was rewritten, and still outlasts the short limit these tests set.
     SLOW_STRETCHES = {
         "emoji": "\U0001f600" * 24_000,
         "commas": "," * 24_000,
@@ -492,6 +537,9 @@ class TokenizerBudgetTest(unittest.TestCase):
         patch = mock.patch.object(core, "TOKENIZER_SECONDS", seconds)
         patch.start()
         self.addCleanup(patch.stop)
+
+    def test_the_limit_is_the_ten_seconds_the_readme_promises(self):
+        self.assertEqual(core.TOKENIZER_SECONDS, 10)
 
     def test_text_that_would_take_the_tokenizer_a_minute_is_refused_at_the_limit(self):
         self.short_limit()
@@ -545,6 +593,15 @@ class TokenizerBudgetTest(unittest.TestCase):
                 self.assertTrue(out.startswith("[PERSON], [MEDICAL_RECORD_NUMBER]."), out[:60])
                 self.assertNotIn("Marsh", out)
 
+    def test_a_run_of_colons_with_a_dot_in_it_is_scanned_without_delay(self):
+        # No search is slow on this stretch; the check of a new word for a web address was.
+        stretch = f"ab://{':' * 40_000}{next(_UNSEEN)}.1"
+        started = time.perf_counter()
+        out = deidentify(f"Jane Roe, MRN 4471920.\n{stretch}\nSeen by Dr. Alan Marsh.")
+        self.assertLess(time.perf_counter() - started, 5)
+        self.assertTrue(out.startswith("[PERSON], [MEDICAL_RECORD_NUMBER]."), out[:60])
+        self.assertNotIn("Marsh", out)
+
     def test_every_search_the_tokenizer_makes_stops_at_the_deadline(self):
         tokenizer = shared_tokenizer()
         self.short_limit(-1)
@@ -596,19 +653,20 @@ class TokenizerBudgetTest(unittest.TestCase):
 
         class Scanner:
             def analyze(self, text, language):
-                if text == "outer":
-                    with contextlib.suppress(TokenizerTimedOut):
-                        tokenizer(unseen_word())
-                    with mock.patch.object(core, "TOKENIZER_SECONDS", 10):
-                        self.inner = core.analyze("inner")
-                    self.after_inner = core._TOKENIZER_BUDGET.deadline
+                if text == "inner":  # has a deadline of its own: the outer one has passed
+                    return [len(tokenizer(unseen_word()))]
+                with contextlib.suppress(TokenizerTimedOut):
+                    tokenizer(unseen_word())
+                with mock.patch.object(core, "TOKENIZER_SECONDS", 10):
+                    self.inner = core.analyze("inner")
+                self.after_inner = core._TOKENIZER_BUDGET.deadline
                 return []
 
         scanner = Scanner()
         self.short_limit(-1)
         with mock.patch.object(core, "get_analyzer", return_value=scanner), self.assertRaises(TokenizerTimedOut):
             core.analyze("outer")
-        self.assertEqual(scanner.inner, [])
+        self.assertEqual(scanner.inner, [1])
         self.assertLess(scanner.after_inner, time.monotonic())
 
     def test_a_deadline_on_one_thread_does_not_stop_a_scan_on_another(self):
@@ -640,7 +698,8 @@ class TokenizerBudgetTest(unittest.TestCase):
     def test_the_bounded_tokenizer_can_still_be_copied_and_saved(self):
         import spacy
 
-        tokenizer = shared_tokenizer()
+        tokenizer = spacy.blank("en").tokenizer  # the shared one would copy the model's whole vocabulary
+        core._bound_tokenizer(tokenizer)
         text = "Jane Roe's MRN is 4471920... (see http://u:p@example.org/x), US$5."
         tokens = [token.text for token in tokenizer(text)]
         copied = pickle.loads(pickle.dumps(tokenizer))  # noqa: S301 - what spaCy does to run on several processes

@@ -181,6 +181,7 @@ def build_analyzer() -> AnalyzerEngine:
     _register_custom_recognizers(analyzer)
     for nlp in analyzer.nlp_engine.nlp.values():
         _bound_tokenizer(nlp.tokenizer)
+    _quicken_like_url()
     return analyzer
 
 
@@ -210,8 +211,8 @@ class TokenizerTimedOut(DetectionIncomplete):
 # one character at a time from its ends and searching what is left again. On
 # a long stretch with no whitespace (thousands of emoji, commas or brackets in
 # a row, "x's's's", "US$US$") that takes minutes. No rule says in advance
-# which stretches are slow, so the time is measured instead: ordinary text of
-# 100,000 characters takes a fraction of a second.
+# which stretches are slow, so the time is measured instead: ordinary text
+# uses a small part of the limit even at 100,000 characters.
 TOKENIZER_SECONDS = 10.0
 
 
@@ -256,10 +257,9 @@ class _Budgeted:
 
 
 # Two of the searches spaCy's tokenizer makes are slow on one long stretch with
-# no whitespace: each takes time that grows with the square of the stretch
-# (half a minute on 100,000 characters). Both are replaced by a pattern that matches
-# exactly the same strings. The deadline needs this too: it is only checked
-# between searches.
+# no whitespace: each takes time that grows with the square of the stretch.
+# Both are replaced by a pattern that matches exactly the same strings. The
+# deadline needs this too: it is only checked between searches.
 _SLOW_SEARCHES = {
     # An ellipsis at the end of the stretch. Tried from every dot of a run of
     # dots that is not at the end; a match can only start at the first.
@@ -271,22 +271,48 @@ _SLOW_SEARCHES = {
 }
 
 
-def _quicker(name: str, step):
-    """The tokenizer's search ``name`` with its slow pattern replaced, or ``step`` if there is nothing to replace."""
-    if name not in _SLOW_SEARCHES:
-        return step
-    slow, quick = _SLOW_SEARCHES[name]
+def _rewritten(name: str, step, slow: str, quick: str):
+    """``step``, a bound method of a compiled pattern, with ``slow`` replaced by ``quick`` in that pattern.
+
+    ``step`` itself comes back when it already has ``quick``, and also, with a
+    warning, when it is anything else: it is then as slow as spaCy made it.
+    """
     compiled = getattr(step, "__self__", None)
     pattern = compiled.pattern if isinstance(compiled, re.Pattern) else ""
     if slow in pattern:
         return getattr(re.compile(pattern.replace(slow, quick), compiled.flags), step.__name__)
     if quick not in pattern:
         logging.getLogger(__name__).warning(
-            "spaCy's %s is not the pattern this package speeds up: one search on a long stretch with no "
-            "whitespace can take half a minute or more.",
+            "spaCy's %s is not the pattern this package speeds up: on a long stretch with no whitespace it "
+            "can outlast the time limit for splitting a text into words.",
             name,
         )
     return step
+
+
+def _quicker(name: str, step):
+    """The tokenizer's search ``name`` with its slow pattern replaced, or ``step`` if there is nothing to replace."""
+    return _rewritten(name, step, *_SLOW_SEARCHES[name]) if name in _SLOW_SEARCHES else step
+
+
+def _quicken_like_url() -> None:
+    """Replace the slow web address pattern in the second place spaCy uses it.
+
+    The tokenizer asks of every word it has not met before whether it looks
+    like a web address (``like_url``), with the pattern ``url_match`` starts
+    from. That is one call, made after the last search, so the deadline cannot
+    stop it, and on a long run of colons with a dot in it the call alone
+    outlasts the limit many times over. The pattern is a global of spaCy's
+    module, so every pipeline in the process gets the replacement, which
+    matches the same strings.
+    """
+    lex_attrs = sys.modules.get("spacy.lang.lex_attrs")
+    if lex_attrs is None:  # the engine does not run on spaCy, so nothing asks
+        return
+    spacys_own = getattr(lex_attrs, "URL_MATCH", None)
+    quick = _rewritten("like_url", spacys_own, *_SLOW_SEARCHES["url_match"])
+    if quick is not spacys_own:
+        lex_attrs.URL_MATCH = quick
 
 
 def _bound_tokenizer(tokenizer) -> None:

@@ -42,7 +42,7 @@ characters; `PRESIDIO_PASSWORD_HASH` must be a Werkzeug scrypt or PBKDF2 hash.
 | `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts, counted from sign-in. Using the service does not extend it. 1 to 720. |
 | `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. **Set `0` when clients connect to the service directly**: with `1` and no proxy, a client can write those headers itself, which gets it past the per-address login limit (the per-username limit still holds) and marks its own cookie `Secure` over plain HTTP. |
 | `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. An ordinary 100,000-character note takes about ten seconds. |
-| `PRESIDIO_PATTERN_SECONDS` | `10` | Longest one detection pattern may run on one text. 1 to 60. A request that hits the limit is refused with a 422 and no text. The scan stops at the first pattern to hit it, but a pattern that finishes just inside the limit runs in full first, so a refusal can take up to about twice this long on top of the rest of the scan. Give Gunicorn a `--timeout` of twice the limit plus 40 seconds or more; the 40 is for the ten seconds that splitting the text into words may take and for the rest of an ordinary scan. The 120 seconds in the Gunicorn command below covers a limit up to 40. |
+| `PRESIDIO_PATTERN_SECONDS` | `10` | Longest one detection pattern may run on one text. 1 to 60. A request that hits the limit is refused with a 422 and no text. The scan stops at the first pattern to hit it, but a pattern that finishes just inside the limit runs in full first, so a refusal can take up to about twice this long on top of the rest of the scan. Give Gunicorn a `--timeout` of twice the limit plus 60 seconds or more; the 60 is for the ten seconds that splitting the text into words may take and for the rest of the scan, which takes longer on a busy machine. The 120 seconds in the Gunicorn command below covers a limit up to 30. |
 | `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame: `'none'`, or `'self'` and `https://` origins separated by spaces. A host may start with `*.`. The default refuses all framing. |
 
 A malformed value stops the service at startup.
@@ -104,21 +104,33 @@ Known limits:
 - Detection time grows with the text, and for some text much faster than
   the text. Two limits keep a scan from running for minutes. Both refuse
   the whole text:
-  - **Splitting the text into words** may take ten seconds
-    (`TOKENIZER_SECONDS`). An ordinary note of 100,000 characters takes a
-    fraction of a second. What takes longer is a long stretch with no
+  - **Splitting the text into words** may take ten seconds. The limit is
+    `TOKENIZER_SECONDS`, a constant in `anonymize_data.core` and not a
+    setting of the service. An ordinary note of 100,000 characters uses
+    a small part of it. What takes longer is a long stretch with no
     space or line break that spaCy strips one character at a time:
-    20,000 emoji, commas or brackets in a row need over half a minute.
-    Past the limit the scan stops with `TokenizerTimedOut`, which is a
+    20,000 emoji, commas or brackets in a row need several times the
+    limit. Past it the scan stops with `TokenizerTimedOut`, which is a
     `DetectionIncomplete`. Long stretches that split quickly are not
     affected: a 5,000-character link, a base64 image, a line of CSV, a
-    paragraph of Chinese. The clock is read between spaCy's searches, so
-    one search must not be slow by itself. Two of spaCy's were (a run of
-    dots followed by a letter, and "x:x:x:"), and are replaced by patterns
-    that match the same strings. A spaCy release that words either one
-    differently is not replaced: the package logs a warning when the
-    engine is built, and one search on a 100,000-character stretch can
-    then take half a minute.
+    paragraph of Chinese.
+    - The ten seconds are time on the clock, not processor time. A
+      stretch that splits in six seconds on an idle machine (about
+      7,000 commas in a row) is refused on one busy enough to make it
+      take ten.
+    - The clock is read between spaCy's searches, so no single step may
+      be slow by itself. Three of spaCy's were: two searches (a run of
+      dots followed by a letter, and "x:x:x:") and the check of each new
+      word for a web address (a run of colons with a dot in it). All
+      three now use patterns that match the same strings. The third is a
+      global of spaCy's own module, so it is replaced for every spaCy
+      pipeline in the process.
+    - A spaCy release that words one of these patterns differently is
+      not replaced: the package logs a warning when the engine is built,
+      and that one step can then outlast the limit on a long stretch.
+    - The limit applies to scans made through this package's functions.
+      An engine from `build_analyzer()` that is called directly has the
+      replaced patterns but no limit.
   - **Each pattern** has its own limit. When a pattern runs out of time,
     Presidio carries on without its matches; this package stops the scan
     there and raises `DetectionIncomplete` instead of returning that

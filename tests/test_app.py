@@ -252,7 +252,7 @@ def test_a_scan_cut_short_by_a_timeout_returns_no_text(logged_in, caplog):
 def test_text_that_cannot_be_split_into_words_in_time_returns_no_text(logged_in, caplog, monkeypatch):
     from anonymize_data import core
 
-    # 20,000 commas with no space keep the tokenizer busy for over half a minute.
+    # 20,000 commas with no space keep the tokenizer busy for many times the service's limit.
     text = "Jane Roe, MRN 4471920. " + "," * 20_000
     monkeypatch.setattr(core, "TOKENIZER_SECONDS", 0.2)
     for path in ("/anonymize", "/pii/extract", "/pii/deidentify"):
