@@ -239,6 +239,7 @@ def test_a_scan_cut_short_by_a_timeout_returns_no_text(logged_in, caplog):
             res = logged_in.post(path, json={"text": slow})
             assert res.status_code == 422, path
             assert set(res.get_json()) == {"error"}, path
+            assert "smaller parts" in res.get_json()["error"], path
             refusal = [record.getMessage() for record in caplog.records if record.name == app.logger.name]
             assert len(refusal) == 1 and "ran out of time on pattern" in refusal[0], path
             for told in (res.get_data(as_text=True), refusal[0]):
@@ -246,6 +247,27 @@ def test_a_scan_cut_short_by_a_timeout_returns_no_text(logged_in, caplog):
                     assert part not in told, (path, part)
     finally:
         set_pattern_timeout(before)
+
+
+def test_text_that_cannot_be_split_into_words_in_time_returns_no_text(logged_in, caplog, monkeypatch):
+    from anonymize_data import core
+
+    # 20,000 commas with no space keep the tokenizer busy for many times the service's limit.
+    text = "Jane Roe, MRN 4471920. " + "," * 20_000
+    monkeypatch.setattr(core, "TOKENIZER_SECONDS", 0.2)
+    for path in ("/anonymize", "/pii/extract", "/pii/deidentify"):
+        caplog.clear()
+        started = time.perf_counter()
+        res = logged_in.post(path, json={"text": text})
+        assert time.perf_counter() - started < 5, path
+        assert res.status_code == 422, path
+        assert set(res.get_json()) == {"error"}, path
+        assert "no space or line break" in res.get_json()["error"], path
+        refusal = [record.getMessage() for record in caplog.records if record.name == app.logger.name]
+        assert len(refusal) == 1 and "Splitting the text into words ran out of time" in refusal[0], path
+        for told in (res.get_data(as_text=True), refusal[0]):
+            for part in ("Jane", "Roe", "4471920", ",,"):
+                assert part not in told, (path, part)
 
 
 def test_an_ordinary_note_at_the_size_limit_succeeds_under_the_cap(logged_in):

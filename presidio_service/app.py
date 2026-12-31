@@ -21,6 +21,7 @@ from throttle import LoginThrottle
 try:
     from anonymize_data.core import (
         DetectionIncomplete,
+        TokenizerTimedOut,
         confirm_timeouts_are_seen,
         get_analyzer,
         set_pattern_timeout,
@@ -32,6 +33,7 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from anonymize_data.core import (
         DetectionIncomplete,
+        TokenizerTimedOut,
         confirm_timeouts_are_seen,
         get_analyzer,
         set_pattern_timeout,
@@ -119,9 +121,15 @@ def _api_error(err: ApiError):
 
 @app.errorhandler(DetectionIncomplete)
 def _detection_incomplete(err: DetectionIncomplete):
-    # Safe to log: the message names a pattern, never the text.
+    # Safe to log: the message names a pattern or a step, never the text.
     app.logger.warning("Scan refused: %s", err)
-    message = "The text could not be fully scanned in time, so nothing was returned. Send it in smaller parts."
+    if isinstance(err, TokenizerTimedOut):
+        message = (
+            "The text could not be split into words in time, so nothing was returned. The usual cause is a long "
+            "stretch with no space or line break, such as a run of symbols. Remove it or break it up."
+        )
+    else:
+        message = "The text could not be fully scanned in time, so nothing was returned. Send it in smaller parts."
     return jsonify({"error": message}), 422
 
 

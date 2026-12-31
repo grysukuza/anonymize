@@ -32,4 +32,4 @@ EXPOSE 5000
 
 # --preload imports the app once before forking, so both workers share one
 # loaded copy of the spaCy model instead of each loading their own.
-CMD ["gunicorn", "--preload", "-w", "2", "-b", "0.0.0.0:5000", "app:app"]
+CMD ["gunicorn", "--preload", "-w", "2", "--timeout", "120", "-b", "0.0.0.0:5000", "app:app"]
