@@ -42,7 +42,7 @@ characters; `PRESIDIO_PASSWORD_HASH` must be a Werkzeug scrypt or PBKDF2 hash.
 | `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts, counted from sign-in. Using the service does not extend it. 1 to 720. |
 | `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. **Set `0` when clients connect to the service directly**: with `1` and no proxy, a client can write those headers itself, which gets it past the per-address login limit (the per-username limit still holds) and marks its own cookie `Secure` over plain HTTP. |
 | `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. An ordinary 100,000-character note takes about ten seconds. Thousands of emoji in a row with no space between them can take minutes (issue #24); under Gunicorn the worker timeout ends such a request with an error page and no text. |
-| `PRESIDIO_PATTERN_SECONDS` | `10` | Longest one detection pattern may run on one text. 1 to 60. A request that hits the limit is refused with a 422 and no text. The scan stops at the first pattern to hit it, but a pattern that finishes just inside the limit runs in full first, so a refusal can take up to about twice this long on top of the rest of the scan. Keep Gunicorn's `--timeout` at twice the limit plus 30 seconds or more: the 120 seconds this service is started with covers a limit up to 45. |
+| `PRESIDIO_PATTERN_SECONDS` | `10` | Longest one detection pattern may run on one text. 1 to 60. A request that hits the limit is refused with a 422 and no text. The scan stops at the first pattern to hit it, but a pattern that finishes just inside the limit runs in full first, so a refusal can take up to about twice this long on top of the rest of the scan. Keep Gunicorn's `--timeout` at twice the limit plus 30 seconds or more: the 120 seconds in the Gunicorn command below covers a limit up to 45. |
 | `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame: `'none'`, or `'self'` and `https://` origins separated by spaces. A host may start with `*.`. The default refuses all framing. |
 
 A malformed value stops the service at startup.
@@ -56,11 +56,13 @@ python app.py
 
 In production (with Gunicorn):
 ```bash
-gunicorn --preload -w 2 -b 0.0.0.0:5000 app:app
+gunicorn --preload -w 2 --timeout 120 -b 0.0.0.0:5000 app:app
 ```
 
 `--preload` loads the app (and its spaCy model) once before forking, so the
 workers share one copy of the model instead of each loading their own.
+`--timeout 120` gives a slow scan time to be refused with a 422: Gunicorn's
+default of 30 seconds would end the request first, with an error page.
 
 Set `ANONYMIZE_HASH_KEY` to a secret value so `hash` tokens and `replace`
 values stay the same across restarts (needed to join records on them). Without
@@ -115,17 +117,19 @@ Known limits:
   refuses to run, with a `RuntimeError`, when that warning could not arrive:
   the `presidio-analyzer` logger or the package's handler on it is
   silenced, filtered, removed, replaced or put behind another handler.
-  `logging.config.dictConfig` does this when it is not given
-  `disable_existing_loggers: False`, and also when it configures the
-  `presidio-analyzer` logger itself, which replaces that logger's
-  handlers. The service also forces one timeout at startup and does not
-  start unless it is noticed, so a Presidio release that changes the
-  warning stops the service instead of quietly switching the refusal off.
+  `logging.config.dictConfig` and `fileConfig` do this when they are not
+  given `disable_existing_loggers: False`, and also when they configure
+  the `presidio-analyzer` logger itself, which replaces that logger's
+  handlers (an incremental `dictConfig` does not). The service also forces
+  one timeout at startup and does not start unless it is noticed, so a
+  Presidio release that changes the warning stops the service instead of
+  quietly switching the refusal off.
   Library users can run the same check with `confirm_timeouts_are_seen()`
   before any scan is running. Two things get none of this: an engine from
-  `build_analyzer()` that is called directly, and a process whose log
-  record factory (`logging.setLogRecordFactory`) rewrites Presidio's
-  messages after startup.
+  `build_analyzer()` that is called directly, and a process that, after
+  startup, patches logging itself so that Presidio's messages are
+  rewritten or dropped: a log record factory
+  (`logging.setLogRecordFactory`) or a replaced method of the logger.
 
 ## Batches
 

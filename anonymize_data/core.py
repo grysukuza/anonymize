@@ -178,6 +178,8 @@ def build_analyzer() -> AnalyzerEngine:
     # 7,743 test notes got different detections and one lost a name.
     analyzer = AnalyzerEngine(context_aware_enhancer=_BisectingContextEnhancer())
     _register_custom_recognizers(analyzer)
+    for nlp in analyzer.nlp_engine.nlp.values():
+        _bound_tokenizer(nlp.tokenizer)
     return analyzer
 
 
@@ -197,6 +199,45 @@ def get_analyzer() -> AnalyzerEngine:
 
 class DetectionIncomplete(RuntimeError):
     """A pattern ran out of time, so part of the text was never scanned for it."""
+
+
+# Two of the searches spaCy's tokenizer makes are slow on one long stretch with
+# no whitespace: each takes time that grows with the square of the stretch
+# (46 s on 100,000 characters). Both are replaced by a pattern that matches
+# exactly the same strings.
+_SLOW_SEARCHES = {
+    # An ellipsis at the end of the stretch. Tried from every dot of a run of
+    # dots that is not at the end; a match can only start at the first.
+    "suffix_search": (r"|\.\.+$|", r"|(?<!\.)\.\.+$|"),
+    # "user:password@" before a web address. The optional ":password" is
+    # already covered by the "\S+" before it, and made every colon a place to
+    # start over.
+    "url_match": (r"(?:\S+(?::\S*)?@)?", r"(?:\S+@)?"),
+}
+
+
+def _quicker(name: str, step):
+    """The tokenizer's search ``name`` with its slow pattern replaced, or ``step`` if it has none."""
+    compiled = getattr(step, "__self__", None)
+    if not isinstance(compiled, re.Pattern):
+        return step
+    slow, quick = _SLOW_SEARCHES[name]
+    if slow not in compiled.pattern:
+        logging.getLogger(__name__).warning(
+            "spaCy's %s pattern is not the one this package speeds up: one search on a long stretch with no "
+            "whitespace can take a minute.",
+            name,
+        )
+        return step
+    return getattr(re.compile(compiled.pattern.replace(slow, quick), compiled.flags), step.__name__)
+
+
+def _bound_tokenizer(tokenizer) -> None:
+    """Leave a spaCy tokenizer with no search that takes seconds on one long stretch."""
+    for name in _SLOW_SEARCHES:
+        step = getattr(tokenizer, name, None)
+        if step is not None:
+            setattr(tokenizer, name, _quicker(name, step))
 
 
 class _TimeoutWatch(logging.Handler):
@@ -284,7 +325,7 @@ def _timeouts_would_be_seen() -> bool:
     """
     return (
         _PRESIDIO_LOG.isEnabledFor(logging.WARNING)
-        and _PRESIDIO_LOG.handlers[:1] == [_TIMEOUT_WATCH]
+        and any(first is _TIMEOUT_WATCH for first in _PRESIDIO_LOG.handlers[:1])
         and not _PRESIDIO_LOG.filters
         and _TIMEOUT_WATCH.level <= logging.WARNING
         and not _TIMEOUT_WATCH.filters
