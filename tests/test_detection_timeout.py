@@ -2,8 +2,11 @@
 
 import contextlib
 import logging
+import random
+import re
 import sys
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -27,6 +30,10 @@ from anonymize_data import (
 # Stock Presidio's own email pattern needs over a minute for this.
 SLOW = "Jane Roe, MRN 4471920. " + "a." * 9_900 + "@"
 QUICK = "Jane Roe, MRN 4471920."
+
+
+def shared_tokenizer():
+    return core.get_analyzer().nlp_engine.nlp["en"].tokenizer
 
 
 def log_a_timeout_and_carry_on():
@@ -184,6 +191,11 @@ class PatternTimeoutTest(unittest.TestCase):
             def emit(self, record):
                 record.msg, record.args = "[redacted]", ()
 
+            def __eq__(self, other):  # equal to the watch, and still not the watch
+                return True
+
+            __hash__ = logging.Handler.__hash__
+
         with (
             mock.patch.object(log, "handlers", [Rewrites(), *log.handlers]),
             self.assertRaisesRegex(RuntimeError, "behind another handler"),
@@ -221,6 +233,26 @@ class PatternTimeoutTest(unittest.TestCase):
             self.assertRaisesRegex(DetectionIncomplete, "outside the named patterns"),
         ):
             core.analyze(QUICK)
+
+    def test_presidios_timeouts_outside_a_named_pattern_are_refused_without_a_made_up_name(self):
+        # Presidio's two other timeout warnings; their first argument is a number of seconds.
+        for message, args in (
+            ("Allow list regex timed out after %s seconds (word length: %d), keeping result.", (10, 7)),
+            ("IBAN format validation regex timed out after %s seconds.", (10,)),
+        ):
+
+            class Scanner:
+                def analyze(self, text, language, message=message, args=args):
+                    logging.getLogger("presidio-analyzer").warning(message, *args)
+                    return ["found"]
+
+            with (
+                self.subTest(message=message),
+                mock.patch.object(core, "get_analyzer", return_value=Scanner()),
+                self.assertRaisesRegex(DetectionIncomplete, "on a check outside the named patterns") as refused,
+            ):
+                core.analyze(QUICK)
+            self.assertNotIn("pattern 10", str(refused.exception))
 
     def test_a_module_that_only_shares_presidios_name_prefix_is_left_alone(self):
         lookalike = types.ModuleType("presidio_analyzer_plugin")
@@ -328,6 +360,74 @@ class PatternTimeoutTest(unittest.TestCase):
         for seconds in (0, -1):
             with self.subTest(seconds=seconds), self.assertRaises(ValueError):
                 set_pattern_timeout(seconds)
+
+
+class TokenizerSearchTest(unittest.TestCase):
+    """Two of spaCy's own searches took seconds on one long stretch; their replacements match the same strings."""
+
+    def test_the_two_rewritten_searches_match_what_spacys_own_match(self):
+        import spacy
+
+        import corpus
+
+        stock = spacy.blank("en").tokenizer
+        ours = shared_tokenizer()
+        rng = random.Random(11)  # noqa: S311
+        pieces = "a b Z 7 0 . . . : : @ @ / - _ ( ) , ' s $ % # ? ! … é \U0001f600 http:// www. .com x: a. .. ..."
+        pieces = pieces.split() + list("[]=+&;~*")
+        strings = {stretch for row in corpus.MUST_REDACT for stretch in row[1].split()}
+        strings |= {"".join(rng.choice(pieces) for _ in range(rng.randint(1, 40))) for _ in range(20_000)}
+        strings |= {
+            f"{scheme}{user}{host}{path}"
+            for scheme in ("", "http://", "https://", "mailto:")
+            for user in ("", "u@", "u:p@", "u:@", ":p@", "a:b:c@", "a@b@", "u:p:q@x:y@")
+            for host in ("example.com", "a.b.example.org", "localhost", "10.0.0.1", "x")
+            for path in ("", "/", "/p?q=1#f", ":8080/x", "/a:b@c")
+        }
+        for name, (slow, quick) in core._SLOW_SEARCHES.items():
+            original = getattr(stock, name).__self__
+            # A spaCy release that words either pattern differently is not rewritten, and is slow again.
+            self.assertEqual(original.pattern.count(slow), 1, name)
+            rewritten = re.compile(original.pattern.replace(slow, quick), original.flags)
+            search = original.search if name == "suffix_search" else original.match
+            again = rewritten.search if name == "suffix_search" else rewritten.match
+            differ = [text for text in strings if _span(search(text)) != _span(again(text))]
+            self.assertEqual(differ[:3], [], name)
+        differ = [text for text in strings if [t.text for t in stock(text)] != [t.text for t in ours(text)]]
+        self.assertEqual(differ[:3], [])
+
+    def test_a_spacy_pattern_worded_differently_is_reported(self):
+        import spacy
+
+        tokenizer = spacy.blank("en").tokenizer
+        tokenizer.suffix_search = re.compile(r"[.,]+$").search
+        with self.assertLogs("anonymize_data.core", "WARNING") as logged:
+            core._bound_tokenizer(tokenizer)
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn("suffix_search", logged.output[0])
+        self.assertEqual([token.text for token in tokenizer("Roe..")], ["Roe", ".."])
+
+    def test_a_rewritten_pattern_keeps_its_flags(self):
+        import spacy
+
+        tokenizer = spacy.blank("en").tokenizer
+        tokenizer.suffix_search = re.compile(r"mg$|\.\.+$|ml$", re.IGNORECASE).search
+        core._bound_tokenizer(tokenizer)
+        self.assertIn(r"(?<!\.)", tokenizer.suffix_search.__self__.pattern)
+        self.assertTrue(tokenizer.suffix_search("5MG"))
+
+    def test_no_single_search_is_slow_on_a_long_stretch(self):
+        # Before the rewrite each of these took 1.8 seconds.
+        tokenizer = shared_tokenizer()
+        for name, stretch in (("suffix_search", "." * 19_999 + "a"), ("url_match", "x:" * 10_000)):
+            with self.subTest(step=name):
+                started = time.perf_counter()
+                getattr(tokenizer, name)(stretch)
+                self.assertLess(time.perf_counter() - started, 0.5)
+
+
+def _span(match):
+    return match and match.span()
 
 
 if __name__ == "__main__":
