@@ -9,6 +9,7 @@ anonymize_data: de-identification of medical text.
 
 from .core import (
     DetectionIncomplete,
+    UnbrokenTextTooLong,
     anonymize_medical_text,
     build_analyzer,
     confirm_timeouts_are_seen,
@@ -29,6 +30,7 @@ __all__ = [
     "set_pattern_timeout",
     "confirm_timeouts_are_seen",
     "DetectionIncomplete",
+    "UnbrokenTextTooLong",
     "extract_pii",
     "deidentify",
     "replace_spans",

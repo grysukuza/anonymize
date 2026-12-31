@@ -195,7 +195,9 @@ def test_thousands_of_nested_brackets_are_a_400(client):
 
 
 def test_a_number_too_long_to_adjust_is_refused(logged_in):
-    body = {"text": "Count " + "7" * 5000, "adjust_numbers": True, "number_delta": 1}
+    # Still under the cap on unbroken stretches, which would refuse it first with a 422.
+    digits = "7" * (app_module.MAX_NUMBER_DIGITS + 200)
+    body = {"text": "Count " + digits, "adjust_numbers": True, "number_delta": 1}
     res = logged_in.post("/anonymize", json=body)
     assert res.status_code == 400
     assert "adjust_numbers" in res.get_json()["error"]
@@ -230,7 +232,7 @@ def test_a_scan_cut_short_by_a_timeout_returns_no_text(logged_in, caplog):
 
     from anonymize_data import set_pattern_timeout
 
-    slow = "Jane Roe, MRN 4471920. " + "a." * 9_900 + "@"
+    slow = "Jane Roe, MRN 4471920. " + "a." * 2_000 + "@"
     before = pattern_recognizer.REGEX_TIMEOUT_SECONDS
     set_pattern_timeout(0.05)
     try:
@@ -239,6 +241,7 @@ def test_a_scan_cut_short_by_a_timeout_returns_no_text(logged_in, caplog):
             res = logged_in.post(path, json={"text": slow})
             assert res.status_code == 422, path
             assert set(res.get_json()) == {"error"}, path
+            assert "smaller parts" in res.get_json()["error"], path
             refusal = [record.getMessage() for record in caplog.records if record.name == app.logger.name]
             assert len(refusal) == 1 and "ran out of time on pattern" in refusal[0], path
             for told in (res.get_data(as_text=True), refusal[0]):
@@ -246,6 +249,23 @@ def test_a_scan_cut_short_by_a_timeout_returns_no_text(logged_in, caplog):
                     assert part not in told, (path, part)
     finally:
         set_pattern_timeout(before)
+
+
+def test_text_with_a_very_long_unbroken_stretch_is_refused_at_once(logged_in, caplog):
+    text = "Jane Roe, MRN 4471920. " + "," * 20_000
+    for path in ("/anonymize", "/pii/extract", "/pii/deidentify"):
+        caplog.clear()
+        started = time.perf_counter()
+        res = logged_in.post(path, json={"text": text})
+        assert time.perf_counter() - started < 1, path
+        assert res.status_code == 422, path
+        assert set(res.get_json()) == {"error"}, path
+        assert "no space or line break" in res.get_json()["error"], path
+        refusal = [record.getMessage() for record in caplog.records if record.name == app.logger.name]
+        assert len(refusal) == 1 and "20,000 characters" in refusal[0], path
+        for told in (res.get_data(as_text=True), refusal[0]):
+            for part in ("Jane", "Roe", "4471920", ",,"):
+                assert part not in told, (path, part)
 
 
 def test_an_ordinary_note_at_the_size_limit_succeeds_under_the_cap(logged_in):

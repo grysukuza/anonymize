@@ -1,9 +1,12 @@
-"""A scan cut short by a pattern timeout is refused, never returned as if complete."""
+"""A scan is refused, never returned as if complete, when a pattern times out or the text is over the cap on
+unbroken stretches."""
 
 import contextlib
 import logging
+import random
 import sys
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -15,6 +18,7 @@ except ImportError:  # the lightweight auth CI job doesn't install presidio
 from anonymize_data import (
     BatchProcessor,
     DetectionIncomplete,
+    UnbrokenTextTooLong,
     anonymize_medical_text,
     confirm_timeouts_are_seen,
     core,
@@ -23,8 +27,10 @@ from anonymize_data import (
     set_pattern_timeout,
 )
 
-# Stock Presidio's own email pattern needs over a minute for this.
-SLOW = "Jane Roe, MRN 4471920. " + "a." * 9_900 + "@"
+# Stock Presidio's email and web address patterns need over half a second for
+# this, ten times the limit these tests set. Its 4,001-character stretch is
+# under the cap on unbroken text, so the cap does not refuse it first.
+SLOW = "Jane Roe, MRN 4471920. " + "a." * 2_000 + "@"
 QUICK = "Jane Roe, MRN 4471920."
 
 
@@ -48,7 +54,7 @@ class PatternTimeoutTest(unittest.TestCase):
         # Before this check the call returned "...[UNIQUE_ID].k2clinic.io": the
         # address pattern had run out of time, so only the digits were caught.
         with self.assertRaises(DetectionIncomplete):
-            deidentify("a." * 9_900 + "@\nPortal: jroe-4471920.k2clinic.io")
+            deidentify("a." * 2_000 + "@\nPortal: jroe-4471920.k2clinic.io")
 
     def test_the_one_shot_pipeline_refuses_when_only_its_second_scan_was_cut_short(self):
         # It scans a note with numeric dates twice, and either scan can run out of time.
@@ -279,6 +285,104 @@ class PatternTimeoutTest(unittest.TestCase):
         for seconds in (0, -1):
             with self.subTest(seconds=seconds), self.assertRaises(ValueError):
                 set_pattern_timeout(seconds)
+
+
+class UnbrokenStretchTest(unittest.TestCase):
+    """spaCy's time grows with the square of some stretches that have no whitespace."""
+
+    # Without the cap each of these takes the tokenizer over half a minute.
+    SLOW_STRETCHES = {
+        "emoji": "\U0001f600" * 24_000,
+        "commas": "," * 24_000,
+        "brackets before letters": "(" * 2_000 + "a" * 50_000,
+        "possessives": "x" + "'s" * 12_000,
+        "currency prefixes": "US$" * 8_000,
+        "colons between letters": "x:" * 48_000,
+    }
+    # The slowest symbols found. Stretches built from them must differ: spaCy
+    # remembers a stretch it has already split.
+    SLOWEST = ["\U0001f600", "\u20ac", "=", "$", "+", "%", "(", ",", "!", ";", "'", "["]
+
+    class Scanner:
+        """Stands in for the engine where only the cap is being tested."""
+
+        def analyze(self, text, language):
+            return []
+
+    def test_text_that_would_take_the_tokenizer_a_minute_is_refused_at_once(self):
+        for name, stretch in self.SLOW_STRETCHES.items():
+            for run in (extract_pii, deidentify, anonymize_medical_text):
+                with self.subTest(stretch=name, run=run.__name__):
+                    started = time.perf_counter()
+                    with self.assertRaisesRegex(UnbrokenTextTooLong, "no whitespace"):
+                        run("Jane Roe, MRN 4471920. " + stretch)
+                    self.assertLess(time.perf_counter() - started, 1)
+
+    def test_text_over_the_cap_never_reaches_the_engine(self):
+        scanner = mock.Mock()
+        with mock.patch.object(core, "get_analyzer", return_value=scanner), self.assertRaises(UnbrokenTextTooLong):
+            core.analyze("Jane Roe " + "," * 5_000)
+        scanner.analyze.assert_not_called()
+
+    def test_the_refusal_is_also_a_detection_incomplete(self):
+        with self.assertRaises(DetectionIncomplete):
+            extract_pii("," * 5_000)
+
+    def test_the_refusal_names_a_length_and_none_of_the_text(self):
+        with self.assertRaises(UnbrokenTextTooLong) as refused:
+            extract_pii("Jane Roe 4471920 " + "," * 5_000)
+        self.assertIn("5,000 characters", str(refused.exception))
+        for part in ("Jane", "Roe", "4471920", ",,"):
+            self.assertNotIn(part, str(refused.exception))
+
+    def test_many_stretches_that_are_each_allowed_are_refused_together(self):
+        rng = random.Random(7)  # noqa: S311
+        stretches = ["".join(rng.choice(self.SLOWEST) for _ in range(1_000)) for _ in range(21)]
+        with self.assertRaises(UnbrokenTextTooLong):
+            extract_pii(" ".join(stretches))
+
+    def test_the_worst_text_still_allowed_is_scanned_in_seconds(self):
+        rng = random.Random(7)  # noqa: S311
+        stretches = ["".join(rng.choice(self.SLOWEST) for _ in range(999)) for _ in range(20)]
+        text = "Jane Roe, MRN 4471920. " + " ".join(stretches)
+        self.assertLessEqual(sum(len(stretch) ** 2 for stretch in text.split()), core.MAX_UNBROKEN_WORK)
+        started = time.perf_counter()
+        out = deidentify(text)
+        self.assertLess(time.perf_counter() - started, 30)
+        self.assertTrue(out.startswith("[PERSON], [MEDICAL_RECORD_NUMBER]. "))
+
+    def test_ordinary_long_stretches_are_still_scanned(self):
+        link = "https://portal.k2clinic.io/visit?" + "&".join(f"field{n}=value{n}" for n in range(150))
+        blob = "QUJD" * 1_000
+        rule = "=" * 120
+        ordinary = (("a 2,500-character link", link), ("4,000 characters of base64", blob), ("a table rule", rule))
+        for name, stretch in ordinary:
+            with self.subTest(stretch=name):
+                out = deidentify(f"Jane Roe, MRN 4471920.\n{stretch}\nSeen by Dr. Alan Marsh.")
+                self.assertTrue(out.startswith("[PERSON], [MEDICAL_RECORD_NUMBER]."))
+                self.assertNotIn("Marsh", out)
+
+    def test_whitespace_of_any_kind_breaks_a_stretch(self):
+        with mock.patch.object(core, "get_analyzer", return_value=self.Scanner()):
+            for name, space in (("space", " "), ("newline", "\n"), ("tab", "\t"), ("no-break space", "\u00a0")):
+                with self.subTest(space=name):
+                    self.assertEqual(core.analyze(space.join(["," * 100] * 1_000)), [])
+            with self.assertRaises(UnbrokenTextTooLong):
+                core.analyze("\u200b".join(["," * 100] * 1_000))  # a zero-width space is not whitespace
+
+    def test_the_cap_is_exact(self):
+        with (
+            mock.patch.object(core, "get_analyzer", return_value=self.Scanner()),
+            mock.patch.object(core, "MAX_UNBROKEN_WORK", 100),
+        ):
+            self.assertEqual(core.analyze("a" * 10), [])
+            self.assertEqual(core.analyze("a" * 6 + " " + "b" * 8), [])
+            with self.assertRaises(UnbrokenTextTooLong):
+                core.analyze("a" * 11)
+            with self.assertRaises(UnbrokenTextTooLong):
+                core.analyze("a" * 6 + " " + "b" * 8 + " c")
+            self.assertEqual(core.analyze(""), [])
+            self.assertEqual(core.analyze(" \n "), [])
 
 
 if __name__ == "__main__":

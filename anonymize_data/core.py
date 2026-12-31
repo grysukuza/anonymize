@@ -196,7 +196,21 @@ def get_analyzer() -> AnalyzerEngine:
 
 
 class DetectionIncomplete(RuntimeError):
-    """A pattern ran out of time, so part of the text was never scanned for it."""
+    """The text could not be scanned in full, so no result is returned."""
+
+
+class UnbrokenTextTooLong(DetectionIncomplete):
+    """The text's stretches without whitespace are too long to split into words in reasonable time."""
+
+
+# spaCy splits text at whitespace and works on each stretch alone. On some
+# stretches (a run of emoji, commas or brackets; "x's's's"; "US$US$") it
+# strips one character at a time and rereads the rest, so its time grows with
+# the square of the stretch. No rule says in advance which stretches are slow,
+# so the sum of the squares of all stretch lengths is capped: one stretch of
+# up to 4,472 characters, or twenty of 1,000. Timings are in
+# presidio_service/README.md under "Detection quality".
+MAX_UNBROKEN_WORK = 20_000_000
 
 
 class _TimeoutWatch(logging.Handler):
@@ -327,6 +341,12 @@ def analyze(text: str, language: str = "en") -> list[RecognizerResult]:
         raise RuntimeError(
             "Pattern timeouts would go unseen: the 'presidio-analyzer' logger or this package's handler on it "
             "is silenced below WARNING, filtered, removed or replaced."
+        )
+    stretches = [len(stretch) for stretch in text.split()]
+    if sum(length * length for length in stretches) > MAX_UNBROKEN_WORK:
+        raise UnbrokenTextTooLong(
+            f"The text has stretches with no whitespace that are too long to scan in reasonable time; "
+            f"the longest is {max(stretches):,} characters."
         )
     outer = _TIMEOUT_WATCH.start()
     try:
