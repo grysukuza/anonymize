@@ -23,6 +23,7 @@ class OptionalSettingsTest(unittest.TestCase):
         self.assertEqual(config.session_hours, 8)
         self.assertEqual(config.trusted_proxies, 1)
         self.assertEqual(config.max_text_chars, 100_000)
+        self.assertEqual(config.pattern_seconds, 10)
         self.assertEqual(config.frame_ancestors, "'none'")
 
     def test_valid_values_are_read(self):
@@ -40,6 +41,12 @@ class OptionalSettingsTest(unittest.TestCase):
         )
         self.assertEqual(config.frame_ancestors, "'self' https://replit.com https://*.replit.dev")
 
+    def test_the_pattern_limit_may_be_one_to_sixty_seconds(self):
+        for value in (1, 7, 60):
+            with self.subTest(value=value):
+                config = load_security_config({**BASE, "PRESIDIO_PATTERN_SECONDS": str(value)})
+                self.assertEqual(config.pattern_seconds, value)
+
     def test_out_of_range_or_malformed_numbers_stop_startup(self):
         for name, value in [
             ("PRESIDIO_SESSION_HOURS", "0"),
@@ -51,6 +58,8 @@ class OptionalSettingsTest(unittest.TestCase):
             ("PRESIDIO_SESSION_HOURS", "\u00b2"),
             ("PRESIDIO_TRUSTED_PROXIES", "\u0663"),
             ("PRESIDIO_MAX_TEXT_CHARS", "9" * 5000),
+            ("PRESIDIO_PATTERN_SECONDS", "0"),
+            ("PRESIDIO_PATTERN_SECONDS", "61"),
         ]:
             with self.subTest(name=name, value=value), self.assertRaisesRegex(RuntimeError, name):
                 load_security_config({**BASE, name: value})

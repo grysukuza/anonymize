@@ -7,7 +7,13 @@ anonymize_data: de-identification of medical text.
   structured detection and four de-identification methods.
 """
 
-from .core import anonymize_medical_text, build_analyzer
+from .core import (
+    DetectionIncomplete,
+    anonymize_medical_text,
+    build_analyzer,
+    confirm_timeouts_are_seen,
+    set_pattern_timeout,
+)
 from .openmed_tools import (
     DEIDENTIFY_METHODS,
     BatchProcessor,
@@ -20,6 +26,9 @@ from .openmed_tools import (
 __all__ = [
     "anonymize_medical_text",
     "build_analyzer",
+    "set_pattern_timeout",
+    "confirm_timeouts_are_seen",
+    "DetectionIncomplete",
     "extract_pii",
     "deidentify",
     "replace_spans",

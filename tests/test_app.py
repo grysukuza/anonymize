@@ -225,6 +225,43 @@ def test_invalid_lang_is_a_json_400(logged_in, lang):
         assert "lang" in res.get_json()["error"]
 
 
+def test_a_scan_cut_short_by_a_timeout_returns_no_text(logged_in, caplog):
+    from presidio_analyzer import pattern_recognizer
+
+    from anonymize_data import set_pattern_timeout
+
+    slow = "Jane Roe, MRN 4471920. " + "a." * 9_900 + "@"
+    before = pattern_recognizer.REGEX_TIMEOUT_SECONDS
+    set_pattern_timeout(0.05)
+    try:
+        for path in ("/anonymize", "/pii/extract", "/pii/deidentify"):
+            caplog.clear()
+            res = logged_in.post(path, json={"text": slow})
+            assert res.status_code == 422, path
+            assert set(res.get_json()) == {"error"}, path
+            refusal = [record.getMessage() for record in caplog.records if record.name == app.logger.name]
+            assert len(refusal) == 1 and "ran out of time on pattern" in refusal[0], path
+            for told in (res.get_data(as_text=True), refusal[0]):
+                for part in ("Jane", "Roe", "4471920", "a.a"):
+                    assert part not in told, (path, part)
+    finally:
+        set_pattern_timeout(before)
+
+
+def test_an_ordinary_note_at_the_size_limit_succeeds_under_the_cap(logged_in):
+    limit = app_module.security_config.max_text_chars
+    note = ((SAMPLE + "\n") * (limit // len(SAMPLE) + 1))[:limit]
+    res = logged_in.post("/pii/deidentify", json={"text": note})
+    assert res.status_code == 200
+    assert "126-48-6789" not in res.get_json()["text"]
+
+
+def test_the_service_caps_the_time_one_pattern_may_run():
+    from presidio_analyzer import pattern_recognizer
+
+    assert pattern_recognizer.REGEX_TIMEOUT_SECONDS == app_module.security_config.pattern_seconds == 10
+
+
 def test_out_of_range_date_shift_is_refused(logged_in):
     res = logged_in.post(
         "/pii/deidentify", json={"text": SAMPLE, "method": "shift_dates", "date_shift_days": 10**12}

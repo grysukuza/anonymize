@@ -17,6 +17,7 @@ class SecurityConfig:
     session_hours: int = 8
     trusted_proxies: int = 1
     max_text_chars: int = 100_000
+    pattern_seconds: int = 10
     frame_ancestors: str = "'none'"
 
 
@@ -112,5 +113,6 @@ def load_security_config(env: Mapping[str, str] | None = None) -> SecurityConfig
         session_hours=_optional_int(source, "PRESIDIO_SESSION_HOURS", 8, 1, 24 * 30),
         trusted_proxies=_optional_int(source, "PRESIDIO_TRUSTED_PROXIES", 1, 0, 5),
         max_text_chars=_optional_int(source, "PRESIDIO_MAX_TEXT_CHARS", 100_000, 1_000, 1_000_000),
+        pattern_seconds=_optional_int(source, "PRESIDIO_PATTERN_SECONDS", 10, 1, 60),
         frame_ancestors=_frame_ancestors(source),
     )

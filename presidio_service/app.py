@@ -19,13 +19,23 @@ from security_config import load_security_config
 from throttle import LoginThrottle
 
 try:
-    from anonymize_data.core import get_analyzer
+    from anonymize_data.core import (
+        DetectionIncomplete,
+        confirm_timeouts_are_seen,
+        get_analyzer,
+        set_pattern_timeout,
+    )
     from anonymize_data.openmed_tools import DEIDENTIFY_METHODS, deidentify, extract_pii, replace_spans
 except ModuleNotFoundError:
     # Running from presidio_service/ without the package installed: the
     # repository root (one level up) holds anonymize_data/.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from anonymize_data.core import get_analyzer
+    from anonymize_data.core import (
+        DetectionIncomplete,
+        confirm_timeouts_are_seen,
+        get_analyzer,
+        set_pattern_timeout,
+    )
     from anonymize_data.openmed_tools import DEIDENTIFY_METHODS, deidentify, extract_pii, replace_spans
 
 LANGUAGES = ("en",)
@@ -88,6 +98,11 @@ CONTENT_SECURITY_POLICY = (
 # Warm the shared engine at import time so the first request doesn't pay the
 # spaCy model load.
 get_analyzer()
+set_pattern_timeout(security_config.pattern_seconds)
+# Refuse to start if a pattern timeout would go unnoticed (a changed Presidio
+# or logging setup), instead of finding out from a note that came back partly
+# scanned.
+confirm_timeouts_are_seen()
 
 
 class ApiError(Exception):
@@ -102,6 +117,15 @@ class ApiError(Exception):
 @app.errorhandler(ApiError)
 def _api_error(err: ApiError):
     return jsonify({"error": err.message}), err.status
+
+
+@app.errorhandler(DetectionIncomplete)
+def _detection_incomplete(err: DetectionIncomplete):
+    # A partial scan would send back text with identifiers still in it.
+    # The reason names a pattern, never the text.
+    app.logger.warning("Scan refused: %s", err)
+    message = "The text could not be fully scanned in time, so nothing was returned. Send it in smaller parts."
+    return jsonify({"error": message}), 422
 
 
 @app.errorhandler(HTTPException)
