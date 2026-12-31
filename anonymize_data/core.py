@@ -12,6 +12,7 @@ import random
 import re
 import sys
 import threading
+import time
 
 from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer, RecognizerResult
 from presidio_analyzer.context_aware_enhancers import LemmaContextAwareEnhancer
@@ -201,10 +202,64 @@ class DetectionIncomplete(RuntimeError):
     """A pattern ran out of time, so part of the text was never scanned for it."""
 
 
+class TokenizerTimedOut(DetectionIncomplete):
+    """Splitting the text into words ran past ``TOKENIZER_SECONDS``, so nothing was scanned."""
+
+
+# spaCy splits text at whitespace and works on each stretch alone, stripping
+# one character at a time from its ends and searching what is left again. On
+# a long stretch with no whitespace (thousands of emoji, commas or brackets in
+# a row, "x's's's", "US$US$") that takes minutes. No rule says in advance
+# which stretches are slow, so the time is measured instead: ordinary text of
+# 100,000 characters takes a fraction of a second.
+TOKENIZER_SECONDS = 10.0
+
+
+class _TokenizerBudget(threading.local):
+    """One thread's deadline for splitting a text into words."""
+
+    deadline: float | None = None
+    ran_out = False
+
+    def start(self) -> tuple[float | None, bool]:
+        """Give this thread a fresh deadline and return the state it replaces, for ``stop`` to put back."""
+        outer = (self.deadline, self.ran_out)
+        self.deadline, self.ran_out = time.monotonic() + TOKENIZER_SECONDS, False
+        return outer
+
+    def stop(self, outer: tuple[float | None, bool]) -> bool:
+        ran_out = self.ran_out
+        self.deadline, self.ran_out = outer
+        return ran_out
+
+
+_TOKENIZER_BUDGET = _TokenizerBudget()
+_TOKENIZER_RAN_OUT = (
+    "Splitting the text into words ran out of time. The usual cause is a long stretch with no whitespace."
+)
+
+
+class _Budgeted:
+    """One of the tokenizer's searches, which stops the scan once the deadline has passed."""
+
+    def __init__(self, step):
+        self.step = step
+        # spaCy reads the compiled pattern from here to save or copy a tokenizer.
+        self.__self__ = getattr(step, "__self__", None)
+
+    def __call__(self, string):
+        deadline = _TOKENIZER_BUDGET.deadline
+        if deadline is not None and time.monotonic() > deadline:
+            _TOKENIZER_BUDGET.ran_out = True
+            raise TokenizerTimedOut(_TOKENIZER_RAN_OUT)
+        return self.step(string)
+
+
 # Two of the searches spaCy's tokenizer makes are slow on one long stretch with
 # no whitespace: each takes time that grows with the square of the stretch
-# (46 s on 100,000 characters). Both are replaced by a pattern that matches
-# exactly the same strings.
+# (half a minute on 100,000 characters). Both are replaced by a pattern that matches
+# exactly the same strings. The deadline needs this too: it is only checked
+# between searches.
 _SLOW_SEARCHES = {
     # An ellipsis at the end of the stretch. Tried from every dot of a run of
     # dots that is not at the end; a match can only start at the first.
@@ -217,27 +272,29 @@ _SLOW_SEARCHES = {
 
 
 def _quicker(name: str, step):
-    """The tokenizer's search ``name`` with its slow pattern replaced, or ``step`` if it has none."""
-    compiled = getattr(step, "__self__", None)
-    if not isinstance(compiled, re.Pattern):
+    """The tokenizer's search ``name`` with its slow pattern replaced, or ``step`` if there is nothing to replace."""
+    if name not in _SLOW_SEARCHES:
         return step
     slow, quick = _SLOW_SEARCHES[name]
-    if slow not in compiled.pattern:
+    compiled = getattr(step, "__self__", None)
+    pattern = compiled.pattern if isinstance(compiled, re.Pattern) else ""
+    if slow in pattern:
+        return getattr(re.compile(pattern.replace(slow, quick), compiled.flags), step.__name__)
+    if quick not in pattern:
         logging.getLogger(__name__).warning(
-            "spaCy's %s pattern is not the one this package speeds up: one search on a long stretch with no "
-            "whitespace can take a minute.",
+            "spaCy's %s is not the pattern this package speeds up: one search on a long stretch with no "
+            "whitespace can take half a minute or more.",
             name,
         )
-        return step
-    return getattr(re.compile(compiled.pattern.replace(slow, quick), compiled.flags), step.__name__)
+    return step
 
 
 def _bound_tokenizer(tokenizer) -> None:
-    """Leave a spaCy tokenizer with no search that takes seconds on one long stretch."""
-    for name in _SLOW_SEARCHES:
+    """Make a spaCy tokenizer stop at the deadline ``analyze`` sets, with no search that is slow by itself."""
+    for name in ("prefix_search", "suffix_search", "infix_finditer", "token_match", "url_match"):
         step = getattr(tokenizer, name, None)
-        if step is not None:
-            setattr(tokenizer, name, _quicker(name, step))
+        if step is not None and not isinstance(step, _Budgeted):
+            setattr(tokenizer, name, _Budgeted(_quicker(name, step)))
 
 
 class _TimeoutWatch(logging.Handler):
@@ -371,10 +428,11 @@ def confirm_timeouts_are_seen() -> None:
 def analyze(text: str, language: str = "en") -> list[RecognizerResult]:
     """Scan ``text`` with the shared analyzer and return a complete result, or raise.
 
-    Raises ``DetectionIncomplete`` when a pattern ran out of time, and
-    ``RuntimeError`` when a timeout could not have been noticed. A result that
-    lacks one pattern's matches looks complete and is not, so it is never
-    returned.
+    Raises ``TokenizerTimedOut`` when splitting the text into words took longer
+    than ``TOKENIZER_SECONDS``, ``DetectionIncomplete`` when a pattern ran out
+    of time, and ``RuntimeError`` when a pattern timeout could not have been
+    noticed. A result that lacks one pattern's matches looks complete and is
+    not, so it is never returned.
     """
     if not _timeouts_would_be_seen():
         raise RuntimeError(
@@ -382,14 +440,19 @@ def analyze(text: str, language: str = "en") -> list[RecognizerResult]:
             "on it is silenced below WARNING, filtered, removed, replaced or behind another handler, or a "
             "Presidio module that keeps a time limit logs to a different logger."
         )
+    engine = get_analyzer()  # before the clock starts: the first call loads the model
     outer = _TIMEOUT_WATCH.start()
+    outer_budget = _TOKENIZER_BUDGET.start()
     try:
-        results = get_analyzer().analyze(text=text, language=language)
+        results = engine.analyze(text=text, language=language)
     finally:
+        ran_out = _TOKENIZER_BUDGET.stop(outer_budget)
         timed_out = _TIMEOUT_WATCH.stop(outer)
+    # These two are reached only when something between Presidio and here
+    # swallowed the exception that should have ended the scan.
+    if ran_out:
+        raise TokenizerTimedOut(_TOKENIZER_RAN_OUT)
     if timed_out:
-        # Reached only when something between Presidio and here swallowed the
-        # watch's exception: the scan ran on, and its result is still partial.
         raise DetectionIncomplete(_ran_out_of_time(timed_out))
     return results
 

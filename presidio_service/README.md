@@ -41,8 +41,8 @@ characters; `PRESIDIO_PASSWORD_HASH` must be a Werkzeug scrypt or PBKDF2 hash.
 | `ANONYMIZE_HASH_KEY` | random per process | Secret key behind `hash` tokens and `replace` values. Set it when the same input must give the same output after a restart (for example to join records). Without it nobody outside the process can reproduce the output, but it changes on every restart. |
 | `PRESIDIO_SESSION_HOURS` | `8` | How long a login lasts, counted from sign-in. Using the service does not extend it. 1 to 720. |
 | `PRESIDIO_TRUSTED_PROXIES` | `1` | Number of reverse proxies in front of the service whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. Replit and most hosts have one. **Set `0` when clients connect to the service directly**: with `1` and no proxy, a client can write those headers itself, which gets it past the per-address login limit (the per-username limit still holds) and marks its own cookie `Secure` over plain HTTP. |
-| `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. An ordinary 100,000-character note takes about ten seconds. Thousands of emoji in a row with no space between them can take minutes (issue #24); under Gunicorn the worker timeout ends such a request with an error page and no text. |
-| `PRESIDIO_PATTERN_SECONDS` | `10` | Longest one detection pattern may run on one text. 1 to 60. A request that hits the limit is refused with a 422 and no text. The scan stops at the first pattern to hit it, but a pattern that finishes just inside the limit runs in full first, so a refusal can take up to about twice this long on top of the rest of the scan. Keep Gunicorn's `--timeout` at twice the limit plus 30 seconds or more: the 120 seconds in the Gunicorn command below covers a limit up to 45. |
+| `PRESIDIO_MAX_TEXT_CHARS` | `100000` | Longest `text` a request may carry. 1,000 to 1,000,000. An ordinary 100,000-character note takes about ten seconds. |
+| `PRESIDIO_PATTERN_SECONDS` | `10` | Longest one detection pattern may run on one text. 1 to 60. A request that hits the limit is refused with a 422 and no text. The scan stops at the first pattern to hit it, but a pattern that finishes just inside the limit runs in full first, so a refusal can take up to about twice this long on top of the rest of the scan. Give Gunicorn a `--timeout` of twice the limit plus 40 seconds or more; the 40 is for the ten seconds that splitting the text into words may take and for the rest of an ordinary scan. The 120 seconds in the Gunicorn command below covers a limit up to 40. |
 | `PRESIDIO_FRAME_ANCESTORS` | `'none'` | Sites allowed to show the page in a frame: `'none'`, or `'self'` and `https://` origins separated by spaces. A host may start with `*.`. The default refuses all framing. |
 
 A malformed value stops the service at startup.
@@ -101,35 +101,55 @@ Known limits:
   Presidio and spaCy, which this engine never overrides: "O2", "L4-L5" and
   "D5" are read as driver's licence numbers, "pain 4/10" and "BP 142/88" as
   dates, and durations such as "3 days" as dates.
-- Detection time grows with the text. When a pattern runs out of time,
-  Presidio carries on without its matches; this package stops the scan
-  there and raises `DetectionIncomplete` instead of returning that partial
-  result. Two of Presidio's own patterns (email and web address) need more
-  than ten seconds on about 16 KB of dotted text with no spaces ("a.a.a."),
-  so the service refuses such text.
-- Dots are slow for the web address pattern even with spaces around them:
-  about a millisecond a dot. At the service's ten-second limit a run of
-  8,000 dots, or a blank form that is mostly dot leaders (90,000 dots in
-  100,000 characters), is refused, where Presidio's own 60 seconds would
-  have scanned it in full. Raise `PRESIDIO_PATTERN_SECONDS` for documents
-  like that.
+- Detection time grows with the text, and for some text much faster than
+  the text. Two limits keep a scan from running for minutes. Both refuse
+  the whole text:
+  - **Splitting the text into words** may take ten seconds
+    (`TOKENIZER_SECONDS`). An ordinary note of 100,000 characters takes a
+    fraction of a second. What takes longer is a long stretch with no
+    space or line break that spaCy strips one character at a time:
+    20,000 emoji, commas or brackets in a row need over half a minute.
+    Past the limit the scan stops with `TokenizerTimedOut`, which is a
+    `DetectionIncomplete`. Long stretches that split quickly are not
+    affected: a 5,000-character link, a base64 image, a line of CSV, a
+    paragraph of Chinese. The clock is read between spaCy's searches, so
+    one search must not be slow by itself. Two of spaCy's were (a run of
+    dots followed by a letter, and "x:x:x:"), and are replaced by patterns
+    that match the same strings. A spaCy release that words either one
+    differently is not replaced: the package logs a warning when the
+    engine is built, and one search on a 100,000-character stretch can
+    then take half a minute.
+  - **Each pattern** has its own limit. When a pattern runs out of time,
+    Presidio carries on without its matches; this package stops the scan
+    there and raises `DetectionIncomplete` instead of returning that
+    partial result. Two of Presidio's own patterns (email and web
+    address) need more than ten seconds on about 16 KB of dotted text
+    with no spaces ("a.a.a."), so the service refuses such text.
+- Dots are slow for Presidio's web address pattern even with spaces around
+  them, and slower the longer the run: 0.2 ms a dot in 60-dot leaders,
+  1.5 ms a dot in runs of a thousand or more. At the service's ten-second
+  limit a run of 8,000 dots, or a blank form that is mostly dot leaders
+  (90,000 dots in 100,000 characters), is refused, where Presidio's own
+  60 seconds would have scanned it in full. Raise
+  `PRESIDIO_PATTERN_SECONDS` for documents like that.
 - The package learns of a timeout from a warning Presidio logs. A scan
   refuses to run, with a `RuntimeError`, when that warning could not arrive:
   the `presidio-analyzer` logger or the package's handler on it is
   silenced, filtered, removed, replaced or put behind another handler.
   `logging.config.dictConfig` and `fileConfig` do this when they are not
-  given `disable_existing_loggers: False`, and also when they configure
-  the `presidio-analyzer` logger itself, which replaces that logger's
-  handlers (an incremental `dictConfig` does not). The service also forces
-  one timeout at startup and does not start unless it is noticed, so a
-  Presidio release that changes the warning stops the service instead of
-  quietly switching the refusal off.
+  told to keep existing loggers (`disable_existing_loggers` set to false),
+  and also when they configure the `presidio-analyzer` logger itself,
+  which replaces that logger's handlers. An incremental `dictConfig` does
+  neither. The service also forces one timeout at startup and does not
+  start unless it is noticed, so a Presidio release that changes the
+  warning stops the service instead of quietly switching the refusal off.
   Library users can run the same check with `confirm_timeouts_are_seen()`
   before any scan is running. Two things get none of this: an engine from
   `build_analyzer()` that is called directly, and a process that, after
   startup, patches logging itself so that Presidio's messages are
   rewritten or dropped: a log record factory
-  (`logging.setLogRecordFactory`) or a replaced method of the logger.
+  (`logging.setLogRecordFactory`) or a replaced method of the logger or of
+  a handler class.
 
 ## Batches
 
@@ -153,7 +173,7 @@ Every `POST` except `/logout` takes a JSON object with
 | 401 | Not logged in, or wrong username or password |
 | 413 | `text` longer than `PRESIDIO_MAX_TEXT_CHARS` |
 | 415 | Body not sent as JSON |
-| 422 | A detection pattern ran out of time, so the text was not fully scanned; nothing is returned |
+| 422 | The text could not be scanned in full: splitting it into words, or one detection pattern, ran out of time. Nothing is returned |
 | 429 | Too many failed logins; `Retry-After` gives the wait in seconds |
 
 Responses are sent with `Cache-Control: no-store`.
