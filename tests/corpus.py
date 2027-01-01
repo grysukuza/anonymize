@@ -1071,6 +1071,9 @@ MUST_REDACT = [
     ('fifth review: dates', 'Visits: 1/5, 2/9, otherwise 3/1.', '3/1'),
     ('fifth review: dates', 'Chemo cycle 1 elsewhere 6/7, cycle 2 here 6/28.', '6/7'),
     ('fifth review: dates', 'Chemo cycle 1 elsewhere 6/7, cycle 2 here 6/28.', '6/28'),
+    ('fourth review: device', 'Hearing aid serial: 21W4A0817', '21W4A0817'),
+    ('fourth review: device', '| Device | Serial |\n| CGM transmitter | 8GK4T2 |', '8GK4T2'),
+    ('M device', '| Field | Value |\n| --- | --- |\n| Serial | 9VN7Q2 |\n| Finding | No edema |', '9VN7Q2'),
 ]
 
 # Identifiers the engine is known to miss. The test fails when one of these
@@ -1093,8 +1096,6 @@ KNOWN_LEAKS = [
     ('fourth review: vehicle', 'Struck by a sedan with tag ABC 1234.', 'ABC 1234'),
     ('fourth review: vehicle', '| Vehicle | Plate | Color |\n| Ford F-150 | 8XYZ456 | red |', '8XYZ456'),
     ('fourth review: vehicle', '| Ford F-150 | 6TRJ244 | red |', '6TRJ244'),
-    ('fourth review: device', 'Hearing aid serial: 21W4A0817', '21W4A0817'),
-    ('fourth review: device', '| Device | Serial |\n| CGM transmitter | 8GK4T2 |', '8GK4T2'),
     ('fourth review: biometric', 'Iris code: IR-55A019C2', 'IR-55A019C2'),
     ('fourth review: other unique id', 'DICOM UID 1.2.840.113619.2.55.3.604688119.971.1489562345.123', '1.2.840.113619.2.55.3.604688119.971.1489562345.123'),
     ('fourth review: other unique id', 'Username: jwhitfield61', 'jwhitfield61'),
@@ -1293,6 +1294,9 @@ MUST_STAY = [
     "Platelets 90 decreased 45",
     "Easter egg sign absent.",
     "serial 12-lead ECGs",
+    "Monitoring, serial: 12-LEAD ECGs. Sinus rhythm.",
+    "Serial: glucose stable without symptoms.",
+    "Serial:\n2HN9M4 documented as model.",
     "mRNA-1273 vaccine given",
     "Rx: metformin 500 mg",
     "Atrial Flutter",
@@ -1351,6 +1355,7 @@ PATTERN_EXAMPLES = {
     "vin": ("VIN 3VWFE21C04M000418", "3VWFE21C04M000418"),
     "plate_field": ("Vehicle tag ABC-4471", "ABC-4471"),
     "serial_field": ("Serial no. PM-88213-A", "PM-88213-A"),
+    "serial_colon": ("Hearing aid serial: 21W4A0817", "21W4A0817"),
     "sn_field": ("SN: NG1882047H", "NG1882047H"),
     "serial_bare": ("pacemaker serial PM88213A7", "PM88213A7"),
     "sn_bare": ("insulin pump sn ng1882047h", "ng1882047h"),
