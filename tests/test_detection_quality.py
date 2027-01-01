@@ -161,6 +161,30 @@ class PatternExamplesTest(unittest.TestCase):
             self.assertIn(value, found, name)
 
 
+class DeviceSerialTest(unittest.TestCase):
+    def test_serial_values_keep_adjacent_clinical_facts(self):
+        note = "Hearing aid SERIAL:\t5XQ-7R642. Tinnitus improved."
+        self.assertEqual(deidentify(note, method="mask"), "Hearing aid SERIAL:\t[DEVICE_ID]. Tinnitus improved.")
+
+    def test_serial_columns_do_not_affect_other_cells_or_the_next_table(self):
+        headings = "  | Device | SERIAL | Finding |\r\n  | --- | :---: | --- |\r\n"
+        rows = "  | CGM transmitter |  8GK4T2  | Skin intact |\r\n  | Hearing aid \\| monitor | 2NL6F9 | No edema |\r\n"
+        next_table = (
+            "| Device | Model | Finding |\r\n| --- | --- | --- |\r\n| Infusion pump | 2GX7L5 | Alarm resolved |"
+        )
+        note = headings + rows + next_table
+        self.assertEqual([entity.text for entity in extract_pii(note)], ["8GK4T2", "2NL6F9"])
+        # In this context spaCy can win the label for an overlapping span.
+        masked = re.sub(r"\[[A-Z_]+\]", "[MASKED]", deidentify(note, method="mask"))
+        expected = rows.replace("8GK4T2", "[MASKED]").replace("2NL6F9", "[MASKED]")
+        self.assertEqual(masked, headings + expected + next_table)
+
+    def test_serial_in_an_ordinary_data_cell_does_not_become_a_header(self):
+        note = "| Device | Reading type | Finding |\n| --- | --- | --- |\n"
+        note += "| CGM transmitter | Serial | Skin intact |\n| Infusion pump | 2GX7L5 | Alarm resolved |"
+        self.assertEqual(deidentify(note, method="mask"), note)
+
+
 def _padding():
     """Texts built to make a careless pattern scan the same characters again
     and again: one short unit repeated, alone, after a label, or before a

@@ -24,7 +24,11 @@ How the patterns are written:
 
 from __future__ import annotations
 
-from presidio_analyzer import Pattern, PatternRecognizer
+from collections.abc import Iterator
+from itertools import chain, pairwise
+import re
+
+from presidio_analyzer import Pattern, PatternRecognizer, RecognizerResult
 
 # Optional separator between a label and its value: "ID: 7", "ID # 7", "ID is 7".
 _SEP = r"\s*+(?:(?:[:#=]|is\b)\s*+)?"
@@ -32,6 +36,15 @@ _DESIGNATOR = r"(?:id|no\.?|number|num|#|code)"
 # A token that looks like an identifier: starts alphanumeric, has a digit.
 # Further groups of four or more digits after a space belong to it ("4471 55018").
 _ID = r"(?=[A-Z0-9-]{0,29}\d)[A-Z0-9][A-Z0-9-]{3,29}\b(?: \d{4,12}\b){0,3}"
+# The short "Serial" label also appears in clinical prose. Require a full
+# code shape, so a finding such as "Serial: 12-lead ECGs" is kept.
+_DEVICE_SERIAL = (
+    r"(?:(?=[A-Z0-9-]{0,29}[A-Z])(?=(?:[A-Z-]{0,29}[0-9]){3})"
+    r"[A-Z0-9][A-Z0-9-]{4,28}[A-Z0-9]|[0-9]{6,30})"
+)
+_SERIAL_CELL = re.compile(_DEVICE_SERIAL, re.IGNORECASE | re.ASCII)
+_PIPE_OR_ESCAPE = re.compile(r"\\.|\|")
+_MARKDOWN_DIVIDER = re.compile(r":?-+:?")
 
 # Name tokens. All case-sensitive, so wrap uses in (?-i:...).
 _NAME = r"\p{Lu}[\p{L}'’-]{0,38}\p{Ll}"  # LaShawn, DeVries, O'Brien, Quintrell-Abernathy, Kraków
@@ -424,6 +437,7 @@ SAFE_HARBOR_PATTERNS: tuple[tuple[str, str, str, float], ...] = (
         rf"\b(?:serial\s*+(?:number|no\.?|#)|s/n|(?:device|implant)\s++{_DESIGNATOR}|udi|imei)(?![A-Za-z]){_SEP}\K{_ID}",
         0.8,
     ),
+    ("DEVICE_ID", "serial_colon", rf"\bserial[ \t]*+:[ \t]*+\K{_DEVICE_SERIAL}(?![\w-]|[./]\w)", 0.8),
     ("DEVICE_ID", "sn_field", rf"\bSN\s*+[:#]\s*+\K{_ID}", 0.8),
     # A bare "serial" is also an adjective ("serial 12-lead ECGs"), and a bare
     # "sn" is tin, so the value must look like a serial: six or more
@@ -505,12 +519,61 @@ SAFE_HARBOR_PATTERNS: tuple[tuple[str, str, str, float], ...] = (
 )
 
 
+def _pipe_rows(text: str) -> Iterator[list[tuple[int, str]]]:
+    """Yield each line's pipe-bounded cells and their offsets in the note."""
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        pipes = [match.start() for match in _PIPE_OR_ESCAPE.finditer(line) if match[0] == "|"]
+        cells = []
+        if pipes and pipes[0] == len(line) - len(line.lstrip()) and pipes[-1] == len(line.rstrip()) - 1:
+            for start, end in pairwise(pipes):
+                cell = line[start + 1 : end]
+                cells.append((offset + end - len(cell.lstrip()), cell.strip()))
+        yield cells
+        offset += len(line)
+
+
+def _serial_cells(text: str) -> Iterator[tuple[int, str]]:
+    serial_columns = ()
+    column_count = 0
+    for row, following in pairwise(chain(_pipe_rows(text), ([],))):
+        labels = tuple(index for index, (_, cell) in enumerate(row) if cell.casefold() == "serial")
+        if labels == (0,) and len(row) == 2 and _SERIAL_CELL.fullmatch(row[1][1]):
+            yield row[1]
+            serial_columns = ()
+            column_count = 0
+            continue
+
+        # A new header followed by an alignment row starts a new table even
+        # when it directly follows the previous table and has the same width.
+        next_is_divider = len(row) == len(following) and all(_MARKDOWN_DIVIDER.fullmatch(c) for _, c in following)
+        if len(row) != column_count or next_is_divider:
+            serial_columns = labels
+            column_count = len(row)
+            continue
+        for index in serial_columns:
+            cell = row[index]
+            if _SERIAL_CELL.fullmatch(cell[1]):
+                yield cell
+
+
+class _DeviceRecognizer(PatternRecognizer):
+    def analyze(self, text, entities, nlp_artifacts=None, regex_flags=None) -> list[RecognizerResult]:
+        results = super().analyze(text, entities, nlp_artifacts, regex_flags)
+        if "|" in text:
+            results.extend(RecognizerResult("DEVICE_ID", start, start + len(value), 0.8)
+                           for start, value in _serial_cells(text))
+        return results
+
+
 def build_safe_harbor_recognizers() -> list[PatternRecognizer]:
-    """Return one PatternRecognizer per entity, built from SAFE_HARBOR_PATTERNS."""
+    """Build one Safe Harbor recognizer per entity."""
     by_entity: dict[str, list[Pattern]] = {}
     for entity, name, regex, score in SAFE_HARBOR_PATTERNS:
         by_entity.setdefault(entity, []).append(Pattern(name=name, regex=regex, score=score))
     return [
-        PatternRecognizer(supported_entity=entity, patterns=patterns, name=f"SafeHarbor_{entity}")
+        (_DeviceRecognizer if entity == "DEVICE_ID" else PatternRecognizer)(
+            supported_entity=entity, patterns=patterns, name=f"SafeHarbor_{entity}"
+        )
         for entity, patterns in by_entity.items()
     ]
